@@ -1,5 +1,14 @@
 import {defineStore} from 'pinia';
 import type {AuthFlow, LoginResponse, MenuView, RelationScopeMap, UserProfileView} from '@/api/auth';
+import {useChatStore} from '@/store/chat';
+
+const resetChatHistoryStore = () => {
+  try {
+    useChatStore().reset();
+  } catch {
+    // 忽略未激活 Pinia 上下文时的清理异常
+  }
+};
 
 const AUTH_FLOW_KEY = 'authFlow';
 const AUTHENTICATED_FLOW: AuthFlow = 'AUTHENTICATED';
@@ -181,11 +190,16 @@ export const useAuthStore = defineStore('auth', {
      * @date 2026-01-23
      */
     applyLoginResponse(response: LoginResponse) {
+      const previousUserId = this.userId;
+      const previousTenantId = this.tenantId;
       const restricted = response.authFlow === PASSWORD_CHANGE_REQUIRED_FLOW;
       this.token = response.token || '';
       this.refreshToken = restricted ? '' : (response.refreshToken || '');
       this.userId = response.userId || 0;
       this.tenantId = response.tenantId;
+      if (previousUserId !== this.userId || previousTenantId !== this.tenantId) {
+        resetChatHistoryStore();
+      }
       this.tenantName = response.tenantName || '';
       this.username = response.username;
       this.nickname = response.nickname || '';
@@ -300,6 +314,7 @@ export const useAuthStore = defineStore('auth', {
       localStorage.removeItem('permissions');
       localStorage.removeItem('relationScopes');
       localStorage.removeItem(AUTH_FLOW_KEY);
+      resetChatHistoryStore();
     },
     /**
      * 用后端会话信息刷新状态。

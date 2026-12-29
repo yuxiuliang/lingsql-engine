@@ -73,11 +73,12 @@ const handleSubmit = async () => {
       return;
     }
     ElMessage.success('密码修改成功');
-  } catch (error: any) {
+  } catch (error: unknown) {
     const fallbackMessage = passwordChanged
       ? '密码已修改，但新会话初始化失败，请重新登录'
       : '密码修改失败';
-    ElMessage.error(error?.message || fallbackMessage);
+    const message = error instanceof Error ? error.message : '';
+    ElMessage.error(message || fallbackMessage);
     if (passwordChanged) {
       authStore.logout();
       await router.replace('/login');
@@ -98,6 +99,8 @@ const handleSubmit = async () => {
 const handleLogout = async () => {
   try {
     await logoutApi();
+  } catch {
+    // 受限会话退出接口异常时仍清理本地凭据并返回登录页
   } finally {
     authStore.logout();
     await router.replace('/login');
@@ -155,12 +158,11 @@ const handleLogout = async () => {
             autocomplete="new-password"
             show-password
             maxlength="32"
-            @keyup.enter="handleSubmit"
           />
         </el-form-item>
         <div class="form-actions">
           <el-button text @click="handleLogout">退出登录</el-button>
-          <el-button type="primary" :loading="submitting" @click="handleSubmit">
+          <el-button type="primary" native-type="submit" :loading="submitting">
             保存并进入系统
           </el-button>
         </div>

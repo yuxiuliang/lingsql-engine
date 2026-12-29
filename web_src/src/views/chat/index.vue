@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import {computed, nextTick, onBeforeUnmount, onMounted, ref, watch} from 'vue';
+import {computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch} from 'vue';
+import {useRouter} from 'vue-router';
 import {ElMessage, ElMessageBox} from 'element-plus';
 import {
   askQuestion,
@@ -7,6 +8,7 @@ import {
   ChatHistoryItem,
   ChatHistoryMessage,
   ChatResult,
+  ChatRunStatus,
   ChatTraceStep,
   deleteChatHistory,
   fetchChatHistory,
@@ -14,9 +16,13 @@ import {
   renameChatHistory
 } from '@/api/chat';
 import {fetchChatRuntimeConfig} from '@/api/config';
+import {useAuthStore} from '@/store/auth';
 import {useChatStore} from '@/store/chat';
+import {collectAllColumns, formatCellValue} from '@/utils/chat-result-insight';
 import {toCustomerFacingError} from '@/utils/customer-facing-error';
+import {isAbortError} from '@/utils/request';
 import ResultInsightPanel from '@/views/chat/ResultInsightPanel.vue';
+import {renderSafeMarkdown} from '@/views/chat/markdown';
 
 /**
  * 对话消息定义。
@@ -31,25 +37,71 @@ interface ChatMessage {
   sql?: string;
   data?: Array<Record<string, unknown>>;
   trace?: ChatTraceStep[];
+  executionId?: string;
+  runStatus?: ChatRunStatus;
+  failureCode?: string;
+  chartOption?: Record<string, unknown> | null;
+  isError?: boolean;
+  isNotice?: boolean;
+  retryQuestion?: string;
 }
 
+const SAMPLE_QUESTIONS = [
+  '统计近 30 天各业务分类的订单总量与金额排行',
+  '查看本月每日核心指标趋势，并总结变化亮点',
+  '对比各区域或渠道的数据分布，找出前 5 名',
+  '汇总本周异常或待处理记录并按类型统计数量'
+];
+
+const ROLE_DISPLAY_MAP: Record<string, string> = {
+  ARCHITECT: 'SQL 架构师',
+  SQL_ARCHITECT: 'SQL 架构师',
+  AUDITOR: '合规审计员',
+  COMPLIANCE_AUDITOR: '合规审计员',
+  ANALYST: '业务分析师',
+  BUSINESS_ANALYST: '业务分析师',
+  SYSTEM: '系统',
+  ORCHESTRATOR: '系统编排'
+};
+
+const router = useRouter();
+const authStore = useAuthStore();
 const chatStore = useChatStore();
-const question = ref('');
-const loading = ref(false);
-const historyLoading = ref(false);
+
+const question = shallowRef('');
+const loading = shallowRef(false);
+const historyLoading = shallowRef(false);
 const messages = ref<ChatMessage[]>([]);
-const messageSeed = ref(1);
-const drawerVisible = ref(false);
-const drawerSql = ref('');
+const messageSeed = shallowRef(1);
+const drawerVisible = shallowRef(false);
+const drawerSql = shallowRef('');
+const sqlWrap = shallowRef(true);
 const messageContainerRef = ref<HTMLDivElement | null>(null);
-const activeConversationId = ref<string | null>(null);
-const currentConversationId = ref<string | null>(null);
-const historyKeyword = ref(chatStore.keyword || '');
-const historyPage = ref(chatStore.page || 1);
-const historySize = ref(chatStore.size || 10);
-const isNarrowScreen = ref(false);
-const historyRequestSeq = ref(0);
+const questionInputRef = ref<{focus?: () => void} | null>(null);
+const activeConversationId = shallowRef<string | null>(null);
+const currentConversationId = shallowRef<string | null>(null);
+const historyKeyword = shallowRef(chatStore.keyword || '');
+const historyPage = shallowRef(chatStore.page || 1);
+const historySize = shallowRef(chatStore.size || 10);
+const isNarrowScreen = shallowRef(false);
+const historyRequestSeq = shallowRef(0);
+const sendRequestSeq = shallowRef(0);
+const approvalRequired = shallowRef(false);
 const expandedTraceMessageIds = ref<number[]>([]);
+const pendingQuestionText = shallowRef('');
+
+let activeAskController: AbortController | null = null;
+let activeHistoryController: AbortController | null = null;
+
+/**
+ * 租户上下文与权限派生状态。
+ */
+const isSysAdmin = computed(() => authStore.isSysAdmin);
+const effectiveTenantId = computed(() => (isSysAdmin.value ? authStore.activeTenantId : authStore.tenantId));
+const tenantSelectionRequired = computed(() => isSysAdmin.value && !authStore.activeTenantId);
+const canOpenApprovalWorkbench = computed(() => {
+  return authStore.isSysAdmin && authStore.hasPermission('ADMIN:APPROVAL:READ');
+});
 
 /**
  * 问题最大长度。
@@ -64,7 +116,7 @@ const resolveMaxQuestionLength = () => {
   }
   return 2000;
 };
-const maxQuestionLength = ref(resolveMaxQuestionLength());
+const maxQuestionLength = shallowRef(resolveMaxQuestionLength());
 
 /**
  * 问题输入提示文案。
@@ -73,11 +125,14 @@ const maxQuestionLength = ref(resolveMaxQuestionLength());
  * @date 2026-01-23
  */
 const questionPlaceholder = computed(() => {
-  return `请输入你的问题，回车发送，Shift+Enter 换行（最多${maxQuestionLength.value}字）`;
+  if (tenantSelectionRequired.value) {
+    return '请先在页面右上角选择目标租户后再发起问数';
+  }
+  return `请输入你的业务问题，回车发送，Shift+Enter 换行（最多${maxQuestionLength.value}字）`;
 });
 
 /**
- * 加载聊天运行时配置。
+ * 加载聊天运行时配置（失败静默使用默认值，不打扰业务用户）。
  *
  * @author 余炘洋
  * @date 2026-01-23
@@ -88,8 +143,8 @@ const loadChatRuntimeConfig = async () => {
     if (config?.maxQuestionLength && config.maxQuestionLength > 0) {
       maxQuestionLength.value = config.maxQuestionLength;
     }
-  } catch (error) {
-    ElMessage.warning('加载输入限制失败，已使用默认配置');
+  } catch {
+    // 静默降级至默认输入上限
   }
 };
 
@@ -104,6 +159,100 @@ const nextMessageId = () => {
   const value = messageSeed.value;
   messageSeed.value += 1;
   return value;
+};
+
+/**
+ * 中止当前正在等待的问答请求，防止会话串线或卸载后回调污染状态。
+ *
+ * @param invalidateSeq 是否推进请求序号以丢弃过期回调
+ * @author 余炘洋
+ * @date 2026-12-29
+ */
+const abortPendingAsk = (invalidateSeq = true) => {
+  if (invalidateSeq) {
+    sendRequestSeq.value += 1;
+  }
+  if (activeAskController) {
+    activeAskController.abort();
+    activeAskController = null;
+  }
+  loading.value = false;
+};
+
+/**
+ * 中止在途的历史详情请求。
+ */
+const abortPendingHistoryDetail = () => {
+  if (activeHistoryController) {
+    activeHistoryController.abort();
+    activeHistoryController = null;
+  }
+};
+
+/**
+ * 判断消息是否处于等待人工审批状态（避免将已续跑完成的审批历史误判为待审批）。
+ */
+const isAwaitingApproval = (message: Pick<ChatMessage, 'runStatus' | 'trace' | 'sql' | 'data'>): boolean => {
+  const status = (message.runStatus || '').toUpperCase();
+  if (status === 'AWAITING_APPROVAL' || status === 'PENDING_APPROVAL') {
+    return true;
+  }
+  if (status) {
+    return false;
+  }
+  if (shouldShowSql(message.sql) || (message.data && message.data.length > 0)) {
+    return false;
+  }
+  const finalStep = resolveFinalTraceStep(message.trace);
+  if (!finalStep) {
+    return false;
+  }
+  const stepStatus = (finalStep.status || '').toUpperCase();
+  const title = finalStep.title || '';
+  return (
+    stepStatus === 'AWAITING_APPROVAL' ||
+    stepStatus === 'PENDING_APPROVAL' ||
+    stepStatus === 'PENDING' ||
+    title.includes('已提交人工审批') ||
+    title.includes('等待人工审批')
+  );
+};
+
+/**
+ * 判断消息是否为降级完成状态。
+ */
+const isDegradedMessage = (message: Pick<ChatMessage, 'runStatus'>): boolean => {
+  const status = (message.runStatus || '').toUpperCase();
+  return status === 'DEGRADED' || status === 'SUCCEEDED_WITH_DEGRADATION';
+};
+
+/**
+ * 判断消息是否为未完成/失败状态。
+ */
+const isFailedMessage = (message: Pick<ChatMessage, 'runStatus' | 'trace' | 'isError' | 'sql'>): boolean => {
+  if (message.isError) {
+    return true;
+  }
+  const status = (message.runStatus || '').toUpperCase();
+  if (status === 'FAILED') {
+    return true;
+  }
+  if (isErrorSql(message.sql)) {
+    return true;
+  }
+  const finalStep = resolveFinalTraceStep(message.trace);
+  return (finalStep?.status || '').toUpperCase() === 'FAILURE';
+};
+
+/**
+ * 统一判断轨迹是否应默认展开：仅发生自愈重试、未完成异常或等待审批时展开；
+ * 正常首轮完成时保持折叠，突出答复正文、指标与图表。
+ */
+const shouldAutoExpandTrace = (message: ChatMessage): boolean => {
+  if (!shouldShowTrace(message.trace)) {
+    return false;
+  }
+  return hasSelfHealing(message.trace) || isFailedMessage(message) || isAwaitingApproval(message);
 };
 
 /**
@@ -123,7 +272,11 @@ const buildMessagesFromDetail = (detail: ChatHistoryDetail): ChatMessage[] => {
       content: message.content,
       sql: message.sql,
       data: message.data || [],
-      trace: message.trace || []
+      trace: message.trace || [],
+      executionId: message.executionId,
+      runStatus: message.runStatus,
+      failureCode: message.failureCode,
+      chartOption: message.chartOption ?? null
     }));
   }
   return [
@@ -134,22 +287,26 @@ const buildMessagesFromDetail = (detail: ChatHistoryDetail): ChatMessage[] => {
       content: detail.answer,
       sql: detail.sql,
       data: detail.data || [],
-      trace: detail.trace || []
+      trace: detail.trace || [],
+      executionId: detail.executionId,
+      runStatus: detail.runStatus,
+      failureCode: detail.failureCode,
+      chartOption: detail.chartOption ?? null
     }
   ];
 };
 
 /**
- * 默认展开最后一条带执行轨迹的助手消息。
+ * 历史回放时按统一策略决定最后一条带轨迹助手消息是否展开。
  *
  * @author 余炘洋
  * @date 2026-04-10
  */
-const expandLatestTraceMessage = () => {
+const syncHistoryTraceExpansion = () => {
   const target = [...messages.value]
     .reverse()
     .find((message) => message.role === 'assistant' && shouldShowTrace(message.trace));
-  expandedTraceMessageIds.value = target ? [target.id] : [];
+  expandedTraceMessageIds.value = target && shouldAutoExpandTrace(target) ? [target.id] : [];
 };
 
 /**
@@ -162,6 +319,21 @@ const expandLatestTraceMessage = () => {
  */
 const shouldShowSql = (sql?: string) => {
   return !!sql && sql !== 'ERROR:NO_SCHEMA_MATCH' && !sql.startsWith('ERROR:');
+};
+
+/**
+ * 判断是否展示「0 行空结果」提示。
+ */
+const shouldShowZeroRowNotice = (message: ChatMessage): boolean => {
+  return (
+    message.role === 'assistant' &&
+    !message.isError &&
+    !message.isNotice &&
+    !isAwaitingApproval(message) &&
+    !isFailedMessage(message) &&
+    shouldShowSql(message.sql) &&
+    (!message.data || message.data.length === 0)
+  );
 };
 
 /**
@@ -192,6 +364,42 @@ const openSqlDrawer = (sql?: string) => {
 };
 
 /**
+ * 复制文本至剪贴板（含非安全上下文兜底）。
+ */
+const copyText = async (text: string, successTip: string) => {
+  if (!text) {
+    return;
+  }
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      ElMessage.success(successTip);
+      return;
+    }
+  } catch {
+    // 走 textarea 兜底复制
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', 'true');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    if (ok) {
+      ElMessage.success(successTip);
+      return;
+    }
+  } catch {
+    // ignore
+  }
+  ElMessage.warning('浏览器未授权剪贴板，请手动选中复制');
+};
+
+/**
  * 判断是否存在执行轨迹。
  *
  * @param trace 执行轨迹
@@ -204,6 +412,13 @@ const shouldShowTrace = (trace?: ChatTraceStep[]) => {
 };
 
 /**
+ * 获取最大尝试轮次。
+ */
+const resolveMaxAttempt = (trace?: ChatTraceStep[]): number => {
+  return (trace || []).reduce((max, step) => Math.max(max, step.attempt || 1), 1);
+};
+
+/**
  * 判断是否触发自愈重试。
  *
  * @param trace 执行轨迹
@@ -212,7 +427,7 @@ const shouldShowTrace = (trace?: ChatTraceStep[]) => {
  * @date 2026-04-07
  */
 const hasSelfHealing = (trace?: ChatTraceStep[]) => {
-  return (trace || []).some((step) => (step.attempt || 1) > 1);
+  return resolveMaxAttempt(trace) > 1;
 };
 
 /**
@@ -269,37 +484,64 @@ const resolveFinalTraceStep = (trace?: ChatTraceStep[]) => {
 };
 
 /**
- * 解析轨迹摘要。
- *
- * @param trace 执行轨迹
- * @return 摘要文本
- * @author 余炘洋
- * @date 2026-04-07
+ * 解析轨迹摘要（准确区分待审批、降级、多轮自愈、失败与首轮完成）。
  */
-const resolveTraceSummary = (trace?: ChatTraceStep[]) => {
-  if (!shouldShowTrace(trace)) {
+const resolveTraceSummary = (message: ChatMessage) => {
+  if (!shouldShowTrace(message.trace)) {
     return '';
   }
-  if (hasSelfHealing(trace)) {
-    const finalStep = resolveFinalTraceStep(trace);
-    return finalStep?.status === 'SUCCESS' ? '已自愈' : '已重试';
+  if (isAwaitingApproval(message)) {
+    return '待审批';
+  }
+  const maxAttempt = resolveMaxAttempt(message.trace);
+  if (isFailedMessage(message)) {
+    return maxAttempt > 1 ? `重试未通过（${maxAttempt}轮）` : '未完成';
+  }
+  if (isDegradedMessage(message)) {
+    return maxAttempt > 1 ? `已自愈·降级（${maxAttempt}轮）` : '已降级完成';
+  }
+  if (maxAttempt > 1) {
+    return `已自愈（${maxAttempt}轮）`;
   }
   return '首轮完成';
 };
 
 /**
- * 解析轨迹面板副标题。
- *
- * @param trace 执行轨迹
- * @return 副标题
- * @author 余炘洋
- * @date 2026-04-07
+ * 解析轨迹摘要样式类。
  */
-const resolveTraceCaption = (trace?: ChatTraceStep[]) => {
-  if (!shouldShowTrace(trace)) {
+const resolveTraceChipClass = (message: ChatMessage) => {
+  if (isAwaitingApproval(message) || isDegradedMessage(message)) {
+    return 'warning';
+  }
+  if (isFailedMessage(message)) {
+    return 'failure';
+  }
+  return 'success';
+};
+
+/**
+ * 解析轨迹面板副标题。
+ */
+const resolveTraceCaption = (message: ChatMessage) => {
+  if (!shouldShowTrace(message.trace)) {
     return '';
   }
-  return hasSelfHealing(trace) ? '包含一次自动纠错流程' : '首轮链路已直接完成';
+  if (isAwaitingApproval(message)) {
+    return '已提交人工审批，审批通过并续跑前不调用模型、不执行 SQL';
+  }
+  const maxAttempt = resolveMaxAttempt(message.trace);
+  if (isFailedMessage(message)) {
+    return maxAttempt > 1
+      ? `已自动纠错尝试 ${maxAttempt} 轮，仍未能通过校验或执行`
+      : '首轮安全校验或查询执行未完成，请按提示调整问法';
+  }
+  if (isDegradedMessage(message)) {
+    return '核心查询已完成，分析解读阶段使用了安全降级答复';
+  }
+  if (maxAttempt > 1) {
+    return `经过 ${maxAttempt - 1} 次自动纠错后已完成查询`;
+  }
+  return '首轮链路已直接完成';
 };
 
 /**
@@ -312,18 +554,42 @@ const resolveTraceCaption = (trace?: ChatTraceStep[]) => {
  */
 const resolveTraceTypeLabel = (type?: string) => {
   if (type === 'THOUGHT') {
-    return '思考';
+    return '规划';
   }
   if (type === 'ACTION') {
-    return '行动';
+    return '执行';
   }
   if (type === 'OBSERVATION') {
-    return '观察';
+    return '校验';
   }
   if (type === 'FINAL') {
     return '结果';
   }
-  return '轨迹';
+  return '阶段';
+};
+
+/**
+ * 解析公开角色展示名。
+ */
+const resolveTraceRoleLabel = (role?: string): string => {
+  if (!role || !role.trim()) {
+    return '';
+  }
+  const normalized = role.trim().toUpperCase();
+  return ROLE_DISPLAY_MAP[normalized] || role.trim();
+};
+
+/**
+ * 格式化公开步骤耗时。
+ */
+const formatTraceDuration = (durationMs?: number): string => {
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) {
+    return '';
+  }
+  if (durationMs >= 1000) {
+    return `${(durationMs / 1000).toFixed(1)} s`;
+  }
+  return `${Math.round(durationMs)} ms`;
 };
 
 /**
@@ -335,13 +601,26 @@ const resolveTraceTypeLabel = (type?: string) => {
  * @date 2026-04-07
  */
 const resolveTraceStatusLabel = (status?: string) => {
-  if (status === 'SUCCESS') {
+  const normalized = (status || '').toUpperCase();
+  if (normalized === 'SUCCESS') {
     return '完成';
   }
-  if (status === 'FAILURE') {
+  if (normalized === 'FAILURE') {
     return '异常';
   }
-  return '处理中';
+  if (normalized === 'PENDING' || normalized === 'PENDING_APPROVAL' || normalized === 'AWAITING_APPROVAL') {
+    return '待审批';
+  }
+  if (normalized === 'DEGRADED' || normalized === 'SUCCEEDED_WITH_DEGRADATION') {
+    return '已降级';
+  }
+  if (normalized === 'SKIPPED') {
+    return '已跳过';
+  }
+  if (normalized === 'INFO') {
+    return '记录';
+  }
+  return '已记录';
 };
 
 /**
@@ -353,11 +632,20 @@ const resolveTraceStatusLabel = (status?: string) => {
  * @date 2026-04-07
  */
 const resolveTraceStatusClass = (status?: string) => {
-  if (status === 'FAILURE') {
+  const normalized = (status || '').toUpperCase();
+  if (normalized === 'FAILURE') {
     return 'failure';
   }
-  if (status === 'SUCCESS') {
+  if (normalized === 'SUCCESS') {
     return 'success';
+  }
+  if (
+    normalized === 'PENDING' ||
+    normalized === 'PENDING_APPROVAL' ||
+    normalized === 'AWAITING_APPROVAL' ||
+    normalized === 'DEGRADED'
+  ) {
+    return 'warning';
   }
   return 'info';
 };
@@ -390,18 +678,17 @@ const resolveAttemptLabel = (attempt?: number) => {
 };
 
 /**
- * 解析表格列名。
- *
- * @param rows 数据行
- * @return 列名列表
- * @author 余炘洋
- * @date 2026-01-23
+ * 解析表格全量列名（合并稀疏行键集合）。
  */
 const resolveColumns = (rows?: Array<Record<string, unknown>>): string[] => {
-  if (!rows || rows.length === 0) {
-    return [];
-  }
-  return Object.keys(rows[0]);
+  return collectAllColumns(rows);
+};
+
+/**
+ * 格式化结果表格单元格。
+ */
+const formatTableCell = (_row: Record<string, unknown>, _column: unknown, cellValue: unknown): string => {
+  return formatCellValue(cellValue);
 };
 
 /**
@@ -425,6 +712,10 @@ const scrollToBottom = async () => {
  * @date 2026-01-23
  */
 const loadHistory = async () => {
+  if (tenantSelectionRequired.value) {
+    chatStore.reset();
+    return;
+  }
   try {
     const history = await fetchChatHistory({
       page: historyPage.value,
@@ -439,6 +730,9 @@ const loadHistory = async () => {
       keyword: historyKeyword.value.trim()
     });
   } catch (error) {
+    if (isAbortError(error)) {
+      return;
+    }
     ElMessage.error(toCustomerFacingError(error instanceof Error ? error.message : '加载历史记录失败'));
   }
 };
@@ -450,11 +744,14 @@ const loadHistory = async () => {
  * @date 2026-01-23
  */
 const startNewChat = () => {
+  abortPendingAsk(true);
+  abortPendingHistoryDetail();
   historyRequestSeq.value += 1;
   historyLoading.value = false;
   messages.value = [];
   expandedTraceMessageIds.value = [];
   question.value = '';
+  pendingQuestionText.value = '';
   activeConversationId.value = null;
   currentConversationId.value = null;
   drawerVisible.value = false;
@@ -469,24 +766,34 @@ const startNewChat = () => {
  * @date 2026-01-23
  */
 const loadHistoryDetail = async (item: ChatHistoryItem) => {
+  abortPendingAsk(true);
+  abortPendingHistoryDetail();
   const requestSeq = historyRequestSeq.value + 1;
   historyRequestSeq.value = requestSeq;
   historyLoading.value = true;
   activeConversationId.value = item.conversationId;
+  const controller = new AbortController();
+  activeHistoryController = controller;
   try {
-    const detail: ChatHistoryDetail = await fetchChatHistoryDetail(item.id);
+    const detail: ChatHistoryDetail = await fetchChatHistoryDetail(item.id, {signal: controller.signal});
     if (requestSeq !== historyRequestSeq.value || activeConversationId.value !== item.conversationId) {
       return;
     }
     currentConversationId.value = detail.conversationId || item.conversationId;
     messages.value = buildMessagesFromDetail(detail);
-    expandLatestTraceMessage();
+    syncHistoryTraceExpansion();
     await scrollToBottom();
   } catch (error) {
+    if (isAbortError(error)) {
+      return;
+    }
     if (requestSeq === historyRequestSeq.value) {
       ElMessage.error(toCustomerFacingError(error instanceof Error ? error.message : '加载历史详情失败'));
     }
   } finally {
+    if (activeHistoryController === controller) {
+      activeHistoryController = null;
+    }
     if (requestSeq === historyRequestSeq.value) {
       historyLoading.value = false;
     }
@@ -494,16 +801,70 @@ const loadHistoryDetail = async (item: ChatHistoryItem) => {
 };
 
 /**
+ * 停止当前页面等待。
+ */
+const handleStopWaiting = () => {
+  if (!loading.value) {
+    return;
+  }
+  const stoppedQuestion = pendingQuestionText.value;
+  abortPendingAsk(true);
+  messages.value.push({
+    id: nextMessageId(),
+    role: 'assistant',
+    content: '已停止页面等待（仅结束前端等待状态；如问题已送达服务端，可稍后刷新左侧会话历史查看处理结果）。',
+    isNotice: true,
+    retryQuestion: stoppedQuestion || undefined
+  });
+  scrollToBottom();
+};
+
+/**
+ * 将示例问题或失败问题填回输入框并聚焦。
+ */
+const fillQuestionInput = async (text: string) => {
+  if (!text) {
+    return;
+  }
+  question.value = text;
+  await nextTick();
+  questionInputRef.value?.focus?.();
+};
+
+/**
+ * 输入框键盘事件：严格过滤中文 IME 组合输入态，防止确认候选词时误发送。
+ */
+const handleInputKeydown = (rawEvent: KeyboardEvent | Event) => {
+  const event = rawEvent as KeyboardEvent;
+  if (event.key !== 'Enter') {
+    return;
+  }
+  if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) {
+    return;
+  }
+  if (event.isComposing || event.keyCode === 229) {
+    return;
+  }
+  event.preventDefault();
+  handleSend();
+};
+
+/**
  * 发送问题并追加对话结果。
  *
+ * @param overrideQuestion 可选重试问题内容
  * @author 余炘洋
  * @date 2026-01-23
  */
-const handleSend = async () => {
+const handleSend = async (overrideQuestion?: string) => {
   if (loading.value) {
     return;
   }
-  const content = question.value.trim();
+  if (tenantSelectionRequired.value) {
+    ElMessage.warning('请先在页面右上角选择目标租户');
+    return;
+  }
+  const content = (typeof overrideQuestion === 'string' ? overrideQuestion : question.value).trim();
   if (!content) {
     ElMessage.warning('请输入问题');
     return;
@@ -512,44 +873,82 @@ const handleSend = async () => {
     ElMessage.warning(`问题长度不能超过${maxQuestionLength.value}字`);
     return;
   }
+
+  const reqSeq = sendRequestSeq.value + 1;
+  sendRequestSeq.value = reqSeq;
+  const controller = new AbortController();
+  activeAskController = controller;
+  pendingQuestionText.value = content;
+
   messages.value.push({id: nextMessageId(), role: 'user', content});
-  question.value = '';
+  if (typeof overrideQuestion !== 'string') {
+    question.value = '';
+  }
   loading.value = true;
   await scrollToBottom();
+
   try {
-    const result: ChatResult = await askQuestion({
-      question: content,
-      conversationId: currentConversationId.value || undefined
-    });
+    const result: ChatResult = await askQuestion(
+      {
+        question: content,
+        conversationId: currentConversationId.value || undefined,
+        approvalRequired: approvalRequired.value ? true : undefined
+      },
+      {
+        signal: controller.signal
+      }
+    );
+    if (reqSeq !== sendRequestSeq.value) {
+      return;
+    }
     const assistantMessage: ChatMessage = {
       id: nextMessageId(),
       role: 'assistant',
       content: result.answer,
       sql: result.sql,
       data: result.data || [],
-      trace: result.trace || []
+      trace: result.trace || [],
+      executionId: result.executionId,
+      runStatus: result.runStatus,
+      failureCode: result.failureCode,
+      chartOption: result.chartOption ?? null
     };
     messages.value.push(assistantMessage);
     currentConversationId.value = result.conversationId || currentConversationId.value;
     activeConversationId.value = currentConversationId.value;
-    // 只在发生自愈重试时自动展开执行轨迹——那才是用户真正需要知道的异常。
-    // 正常首轮完成时保持折叠，把答案、结果概览和图表留在首屏；
-    // 轨迹仍可随时通过「查看执行轨迹」按钮展开。
-    if (hasSelfHealing(assistantMessage.trace)) {
+    if (shouldAutoExpandTrace(assistantMessage)) {
       expandTrace(assistantMessage.id);
     }
     await loadHistory();
   } catch (error) {
-    const message = error instanceof Error ? error.message : '请求失败';
+    if (reqSeq !== sendRequestSeq.value || isAbortError(error)) {
+      return;
+    }
+    const rawMessage = error instanceof Error ? error.message : '请求失败';
     messages.value.push({
       id: nextMessageId(),
       role: 'assistant',
-      content: `调用失败：${toCustomerFacingError(message)}`
+      content: toCustomerFacingError(rawMessage),
+      isError: true,
+      retryQuestion: content
     });
   } finally {
-    loading.value = false;
-    await scrollToBottom();
+    if (activeAskController === controller) {
+      activeAskController = null;
+    }
+    if (reqSeq === sendRequestSeq.value) {
+      loading.value = false;
+      pendingQuestionText.value = '';
+      await scrollToBottom();
+    }
   }
+};
+
+/**
+ * 跳转至人工审批工作台。
+ */
+const goApprovalWorkbench = () => {
+  router.push('/approval');
 };
 
 /**
@@ -566,7 +965,7 @@ const handleRename = async (item: ChatHistoryItem) => {
       cancelButtonText: '取消',
       inputValue: item.question || '',
       inputPlaceholder: '输入新标题'
-    }) as { value: string };
+    }) as {value: string};
     if (!value || !value.trim()) {
       ElMessage.warning('标题不能为空');
       return;
@@ -671,7 +1070,7 @@ const syncViewport = () => {
   isNarrowScreen.value = window.innerWidth <= 980;
 };
 
-const drawerSize = computed(() => (isNarrowScreen.value ? '90%' : '36%'));
+const drawerSize = computed(() => (isNarrowScreen.value ? '92%' : '40%'));
 
 watch(
   () => messages.value.length,
@@ -680,14 +1079,31 @@ watch(
   }
 );
 
+watch(effectiveTenantId, (nextTenantId, previousTenantId) => {
+  if (nextTenantId === previousTenantId) {
+    return;
+  }
+  startNewChat();
+  chatStore.reset();
+  historyPage.value = 1;
+  historyKeyword.value = '';
+  if (nextTenantId) {
+    loadHistory();
+  }
+});
+
 onMounted(() => {
-  loadHistory();
+  if (!tenantSelectionRequired.value) {
+    loadHistory();
+  }
   loadChatRuntimeConfig();
   syncViewport();
   window.addEventListener('resize', syncViewport);
 });
 
 onBeforeUnmount(() => {
+  abortPendingAsk(true);
+  abortPendingHistoryDetail();
   window.removeEventListener('resize', syncViewport);
 });
 </script>
@@ -700,18 +1116,23 @@ onBeforeUnmount(() => {
           <div class="history-title">最近会话</div>
           <div class="history-subtitle">按对话归档</div>
         </div>
-        <el-button class="new-chat-button" @click="startNewChat">+ 开启新对话</el-button>
+        <el-button class="new-chat-button" :disabled="tenantSelectionRequired" @click="startNewChat">
+          + 开启新对话
+        </el-button>
       </div>
       <div class="history-search">
         <el-input
           v-model="historyKeyword"
           size="small"
           clearable
+          :disabled="tenantSelectionRequired"
           placeholder="搜索会话标题"
           @keyup.enter="handleSearch"
           @clear="handleSearch"
         />
-        <el-button size="small" class="search-button" @click="handleSearch">搜索</el-button>
+        <el-button size="small" class="search-button" :disabled="tenantSelectionRequired" @click="handleSearch">
+          搜索
+        </el-button>
       </div>
       <div class="history-list">
         <div
@@ -726,30 +1147,44 @@ onBeforeUnmount(() => {
           @click="loadHistoryDetail(item)"
           @keydown="handleHistoryItemKeydown($event, item)"
         >
-          <div class="history-text">{{ truncateQuestion(item.question) }}</div>
+          <div class="history-text" :title="item.question">{{ truncateQuestion(item.question) }}</div>
           <el-tag v-if="isErrorSql(item.sql)" size="small" type="danger" effect="dark">异常</el-tag>
           <div class="history-actions">
-            <button class="icon-button" type="button" @click.stop="handleRename(item)" title="重命名" aria-label="重命名历史记录">
+            <button
+              class="icon-button"
+              type="button"
+              title="重命名"
+              aria-label="重命名历史记录"
+              @click.stop="handleRename(item)"
+            >
               <svg viewBox="0 0 24 24" aria-hidden="true">
                 <path
                   d="M4 17.25V20h2.75L19.81 6.94l-2.75-2.75L4 17.25zm15.71-9.04a1 1 0 0 0 0-1.41l-2.5-2.5a1 1 0 0 0-1.41 0l-1.83 1.83 3.91 3.91 1.83-1.83z"
                 />
               </svg>
             </button>
-            <button class="icon-button danger" type="button" @click.stop="handleDelete(item)" title="删除" aria-label="删除历史记录">
+            <button
+              class="icon-button danger"
+              type="button"
+              title="删除"
+              aria-label="删除历史记录"
+              @click.stop="handleDelete(item)"
+            >
               <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  d="M6 7h12l-1 13H7L6 7zm3-3h6l1 2H8l1-2z"
-                />
+                <path d="M6 7h12l-1 13H7L6 7zm3-3h6l1 2H8l1-2z"/>
               </svg>
             </button>
           </div>
         </div>
-        <el-empty v-if="!chatStore.historyList.length" description="暂无记录"/>
+        <el-empty
+          v-if="!chatStore.historyList.length"
+          :description="tenantSelectionRequired ? '请先选择租户' : '暂无会话记录'"
+        />
       </div>
       <el-pagination
+        v-if="chatStore.total > 0"
         class="history-pagination"
-        small
+        size="small"
         :total="chatStore.total"
         :page-size="historySize"
         :current-page="historyPage"
@@ -759,27 +1194,100 @@ onBeforeUnmount(() => {
     </aside>
 
     <section class="chat-panel">
+      <el-alert
+        v-if="tenantSelectionRequired"
+        class="tenant-guide-alert"
+        type="warning"
+        show-icon
+        :closable="false"
+        title="当前尚未选择目标租户"
+        description="系统管理员请先在顶部右侧下拉框中选择要问数的租户，选择后将自动加载对应租户的历史会话。"
+      />
+
       <div ref="messageContainerRef" class="chat-messages">
         <div v-for="message in messages" :key="message.id" class="bubble-row" :class="message.role">
           <div class="bubble-avatar">
             <div class="avatar-circle" :class="message.role">{{ message.role === 'user' ? 'U' : '语' }}</div>
           </div>
-          <div class="bubble">
-            <div class="bubble-role">{{ message.role === 'user' ? '用户' : '语数' }}</div>
-            <div class="bubble-content">{{ message.content }}</div>
+          <div
+            class="bubble"
+            :class="{
+              'error-bubble': message.isError,
+              'notice-bubble': message.isNotice,
+              'approval-bubble': message.role === 'assistant' && isAwaitingApproval(message)
+            }"
+          >
+            <div class="bubble-role-row">
+              <span class="bubble-role">{{ message.role === 'user' ? '用户' : '语数' }}</span>
+              <span v-if="message.isError" class="bubble-badge error">查询未完成</span>
+              <span v-else-if="message.isNotice" class="bubble-badge info">已停止等待</span>
+              <span v-else-if="message.role === 'assistant' && isAwaitingApproval(message)" class="bubble-badge warning">
+                等待人工审批
+              </span>
+              <span v-else-if="message.role === 'assistant' && isDegradedMessage(message)" class="bubble-badge warning">
+                降级答复
+              </span>
+            </div>
+
+            <div v-if="message.role === 'user'" class="bubble-content plain-text">{{ message.content }}</div>
+            <div v-else class="bubble-content markdown-body" v-html="renderSafeMarkdown(message.content)"></div>
+
+            <div v-if="message.role === 'assistant' && isAwaitingApproval(message)" class="approval-status-card">
+              <div class="approval-status-title">当前提问已提交人工审批</div>
+              <div class="approval-status-desc">
+                审批通过并续跑前不会调用模型，也不会执行任何 SQL。
+                <span v-if="message.executionId" class="approval-exec-id">执行编号：{{ message.executionId }}</span>
+              </div>
+              <div v-if="canOpenApprovalWorkbench" class="approval-status-actions">
+                <el-button size="small" type="warning" plain @click="goApprovalWorkbench">
+                  前往人工审批工作台
+                </el-button>
+              </div>
+            </div>
+
+            <div v-if="message.role === 'assistant' && (message.isError || message.isNotice) && message.retryQuestion" class="retry-actions">
+              <el-button size="small" type="primary" plain :disabled="loading" @click="handleSend(message.retryQuestion)">
+                重新发送
+              </el-button>
+              <el-button size="small" text @click="fillQuestionInput(message.retryQuestion)">
+                填回输入框修改
+              </el-button>
+            </div>
 
             <div
-              v-if="message.role === 'assistant' && (shouldShowSql(message.sql) || shouldShowTrace(message.trace))"
+              v-if="message.role === 'assistant' && !message.isError && !message.isNotice"
               class="assistant-actions"
             >
-              <button v-if="shouldShowSql(message.sql)" type="button" class="sql-toggle" @click="openSqlDrawer(message.sql)">
+              <button
+                v-if="shouldShowSql(message.sql)"
+                type="button"
+                class="action-link"
+                @click="openSqlDrawer(message.sql)"
+              >
                 查看执行 SQL
               </button>
-              <button v-if="shouldShowTrace(message.trace)" type="button" class="trace-toggle" @click="toggleTrace(message.id)">
+              <button
+                v-if="shouldShowTrace(message.trace)"
+                type="button"
+                class="action-link"
+                @click="toggleTrace(message.id)"
+              >
                 {{ isTraceExpanded(message.id) ? '收起执行轨迹' : '查看执行轨迹' }}
               </button>
-              <span v-if="shouldShowTrace(message.trace)" class="trace-chip" :class="resolveTraceStatusClass(resolveFinalTraceStep(message.trace)?.status)">
-                {{ resolveTraceSummary(message.trace) }}
+              <button
+                v-if="message.content"
+                type="button"
+                class="action-link"
+                @click="copyText(message.content, '答复内容已复制')"
+              >
+                复制答复
+              </button>
+              <span
+                v-if="shouldShowTrace(message.trace)"
+                class="trace-chip"
+                :class="resolveTraceChipClass(message)"
+              >
+                {{ resolveTraceSummary(message) }}
               </span>
             </div>
 
@@ -790,7 +1298,7 @@ onBeforeUnmount(() => {
               <div class="trace-panel-header">
                 <div>
                   <div class="trace-panel-title">智能链路</div>
-                  <div class="trace-panel-caption">{{ resolveTraceCaption(message.trace) }}</div>
+                  <div class="trace-panel-caption">{{ resolveTraceCaption(message) }}</div>
                 </div>
               </div>
               <div class="trace-timeline">
@@ -805,7 +1313,13 @@ onBeforeUnmount(() => {
                     <div class="trace-card-header">
                       <span class="trace-type">{{ resolveTraceTypeLabel(step.type) }}</span>
                       <span class="trace-title">{{ step.title }}</span>
+                      <span v-if="resolveTraceRoleLabel(step.role)" class="trace-role">
+                        {{ resolveTraceRoleLabel(step.role) }}
+                      </span>
                       <span class="trace-attempt">{{ resolveAttemptLabel(step.attempt) }}</span>
+                      <span v-if="formatTraceDuration(step.durationMs)" class="trace-duration">
+                        {{ formatTraceDuration(step.durationMs) }}
+                      </span>
                       <span class="trace-status" :class="resolveTraceStatusClass(step.status)">
                         {{ resolveTraceStatusLabel(step.status) }}
                       </span>
@@ -816,17 +1330,25 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
+            <div v-if="shouldShowZeroRowNotice(message)" class="zero-row-notice">
+              查询已安全执行完成，当前筛选条件下未命中匹配数据（0 行）。您可以放宽时间范围或调整筛选口径后再试。
+            </div>
+
             <template v-if="message.role === 'assistant' && message.data && message.data.length">
               <div class="table-section">
-                <ResultInsightPanel :rows="message.data"/>
-                <div class="table-title">查询结果</div>
+                <ResultInsightPanel :rows="message.data" :chart-option="message.chartOption"/>
+                <div class="table-header-row">
+                  <div class="table-title">查询结果（共 {{ message.data.length }} 行）</div>
+                </div>
                 <el-table class="result-table" :data="message.data" border :max-height="360">
                   <el-table-column
                     v-for="column in resolveColumns(message.data)"
                     :key="column"
                     :prop="column"
                     :label="column"
-                    min-width="120"
+                    min-width="130"
+                    show-overflow-tooltip
+                    :formatter="formatTableCell"
                   />
                 </el-table>
               </div>
@@ -834,26 +1356,72 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <el-empty v-if="!messages.length && !loading" description="暂无对话记录"/>
+        <div v-if="!messages.length && !loading" class="onboarding-empty">
+          <div class="onboarding-badge">语数 LingSQL 智能问数</div>
+          <h2 class="onboarding-title">用自然语言直接向业务数据提问</h2>
+          <p class="onboarding-desc">
+            支持多轮上下文追问，所有查询自动经过只读安全校验与租户数据隔离，并自动生成图表洞察与 CSV 导出。
+          </p>
+          <div class="onboarding-features">
+            <span class="feature-pill">只读 SQL 安全校验</span>
+            <span class="feature-pill">多轮上下文记忆</span>
+            <span class="feature-pill">自动图表与 CSV 导出</span>
+          </div>
+          <div class="sample-section">
+            <div class="sample-title">试试这样提问（点击填入输入框）：</div>
+            <div class="sample-grid">
+              <button
+                v-for="sample in SAMPLE_QUESTIONS"
+                :key="sample"
+                type="button"
+                class="sample-chip"
+                :disabled="tenantSelectionRequired"
+                @click="fillQuestionInput(sample)"
+              >
+                {{ sample }}
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="chat-input-wrapper">
         <div v-if="loading" class="loading-tip">
           <span class="loading-spinner"></span>
-          <span>语数正在检索数据库...</span>
+          <span>语数正在解析问题并安全检索数据库...</span>
+          <el-button size="small" text type="danger" class="stop-button" @click="handleStopWaiting">
+            停止等待
+          </el-button>
         </div>
-        <el-card class="chat-input-card">
+        <el-card class="chat-input-card" shadow="never">
           <el-input
+            ref="questionInputRef"
             v-model="question"
             type="textarea"
-            :autosize="{minRows: 6, maxRows: 10}"
+            :autosize="{minRows: 2, maxRows: 6}"
             :maxlength="maxQuestionLength"
+            :disabled="tenantSelectionRequired"
             show-word-limit
             :placeholder="questionPlaceholder"
-            @keydown.enter.exact.prevent="handleSend"
+            @keydown="handleInputKeydown"
           />
           <div class="chat-input-actions">
-            <el-button type="primary" :loading="loading" :disabled="loading || !question.trim()" @click="handleSend">
+            <div class="input-options">
+              <el-tooltip
+                content="开启后本次提问仅提交人工审批节点，审批通过并续跑前不会调用模型或执行 SQL"
+                placement="top"
+              >
+                <el-checkbox v-model="approvalRequired" :disabled="loading || tenantSelectionRequired">
+                  需要人工审批
+                </el-checkbox>
+              </el-tooltip>
+            </div>
+            <el-button
+              type="primary"
+              :loading="loading"
+              :disabled="loading || tenantSelectionRequired || !question.trim()"
+              @click="handleSend()"
+            >
               发送
             </el-button>
           </div>
@@ -864,10 +1432,15 @@ onBeforeUnmount(() => {
         <div class="history-mask-card">正在加载历史记录...</div>
       </div>
 
-      <el-drawer v-model="drawerVisible" direction="rtl" :size="drawerSize" :with-header="false">
+      <el-drawer v-model="drawerVisible" direction="rtl" :size="drawerSize" :with-header="true" title="执行 SQL">
         <div class="sql-drawer">
-          <div class="sql-drawer-title">执行 SQL</div>
-          <pre class="sql-block">{{ drawerSql }}</pre>
+          <div class="sql-drawer-toolbar">
+            <el-switch v-model="sqlWrap" active-text="自动换行" inactive-text="横向滚动"/>
+            <el-button size="small" type="primary" plain @click="copyText(drawerSql, 'SQL 已复制到剪贴板')">
+              复制 SQL
+            </el-button>
+          </div>
+          <pre class="sql-block" :class="{'wrap-lines': sqlWrap}">{{ drawerSql }}</pre>
         </div>
       </el-drawer>
     </section>
@@ -878,10 +1451,11 @@ onBeforeUnmount(() => {
 .chat-shell {
   height: 100%;
   min-height: 0;
+  box-sizing: border-box;
   display: grid;
   grid-template-columns: 260px 1fr;
-  gap: 16px;
-  padding: 14px;
+  gap: 14px;
+  padding: 12px;
   background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
   border-radius: 16px;
   overflow: hidden;
@@ -889,13 +1463,14 @@ onBeforeUnmount(() => {
 
 .history-panel {
   background: #ffffff;
-  border-radius: 16px;
+  border-radius: 14px;
   padding: 14px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.05);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   min-height: 0;
+  overflow: hidden;
 }
 
 .history-header {
@@ -918,9 +1493,14 @@ onBeforeUnmount(() => {
 .new-chat-button {
   width: 100%;
   border: none;
-  background: #409EFF;
+  background: #2563eb;
   color: #fff;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.2);
+}
+
+.new-chat-button:hover {
+  background: #1d4ed8;
+  color: #fff;
 }
 
 .history-search {
@@ -949,13 +1529,13 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   padding-right: 4px;
   min-height: 0;
 }
 
 .history-pagination {
-  margin-top: 4px;
+  margin-top: 2px;
   display: flex;
   justify-content: center;
 }
@@ -969,63 +1549,63 @@ onBeforeUnmount(() => {
 }
 
 .history-pagination :deep(.el-pager li.is-active) {
-  background: #409EFF;
+  background: #2563eb;
   color: #fff;
 }
 
 .history-item {
   background: #f8fafc;
-  border-radius: 12px;
+  border-radius: 10px;
   border: 1px solid transparent;
-  padding: 10px 12px;
+  padding: 9px 10px;
   display: flex;
   align-items: center;
   gap: 8px;
   color: #334155;
   cursor: pointer;
-  transition: transform 0.2s ease, box-shadow 0.2s ease;
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
   position: relative;
 }
 
 .history-item:hover {
   transform: translateY(-1px);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
 }
 
 .history-item:focus-visible {
   border-color: #3b82f6;
-  box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.22);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22);
 }
 
 .history-item.active {
-  background: rgba(64, 158, 255, 0.12);
+  background: rgba(37, 99, 235, 0.1);
   border-color: rgba(37, 99, 235, 0.32);
 }
 
 .history-text {
   flex: 1;
   font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .history-actions {
   display: flex;
-  gap: 6px;
+  gap: 5px;
   opacity: 0;
   transition: opacity 0.2s ease;
 }
 
-.history-item:hover .history-actions {
-  opacity: 1;
-}
-
+.history-item:hover .history-actions,
 .history-item:focus-within .history-actions {
   opacity: 1;
 }
 
 .icon-button {
-  width: 26px;
-  height: 26px;
-  border-radius: 8px;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
   border: none;
   background: #e2e8f0;
   color: #475569;
@@ -1033,54 +1613,55 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: background 0.2s ease, transform 0.2s ease;
+  transition: background 0.2s ease;
 }
 
 .icon-button:hover {
   background: #cbd5e1;
 }
 
-.icon-button:focus-visible {
-  background: #dbeafe;
-  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.3);
-  transform: translateY(-1px);
-}
-
 .icon-button svg {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
   fill: currentColor;
 }
 
 .icon-button.danger {
-  color: #f87171;
+  color: #ef4444;
 }
 
 .chat-panel {
   position: relative;
   background: #ffffff;
-  border-radius: 16px;
+  border-radius: 14px;
   display: flex;
   flex-direction: column;
   padding: 12px;
   min-height: 0;
+  min-width: 0;
   overflow: hidden;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.05);
+}
+
+.tenant-guide-alert {
+  margin-bottom: 10px;
+  flex-shrink: 0;
 }
 
 .chat-messages {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 8px 8px 120px 8px;
+  padding: 8px 10px 20px;
   display: flex;
   flex-direction: column;
   gap: 16px;
-  min-height: 0;
 }
 
 .bubble-row {
   display: flex;
   gap: 12px;
+  min-width: 0;
 }
 
 .bubble-row.user {
@@ -1090,19 +1671,21 @@ onBeforeUnmount(() => {
 .bubble-avatar {
   display: flex;
   align-items: flex-start;
+  flex-shrink: 0;
 }
 
 .avatar-circle {
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
   font-weight: 600;
+  font-size: 13px;
   color: #fff;
   background: #4f46e5;
-  box-shadow: 0 8px 20px rgba(79, 70, 229, 0.2);
+  box-shadow: 0 6px 14px rgba(15, 23, 42, 0.14);
 }
 
 .avatar-circle.assistant {
@@ -1110,52 +1693,228 @@ onBeforeUnmount(() => {
 }
 
 .avatar-circle.user {
-  background: #409EFF;
+  background: #2563eb;
 }
 
 .bubble {
-  max-width: 76%;
-  background: rgba(255, 255, 255, 0.95);
-  padding: 14px 16px;
-  border-radius: 16px;
-  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.12);
+  max-width: min(82%, 920px);
+  min-width: 0;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  padding: 13px 16px;
+  border-radius: 14px;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.06);
+}
+
+.bubble-row.user .bubble {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+}
+
+.bubble.error-bubble {
+  background: #fff7f7;
+  border-color: #fecaca;
+}
+
+.bubble.notice-bubble {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+
+.bubble.approval-bubble {
+  border-color: #fcd34d;
+  background: #fffbeb;
+}
+
+.bubble-role-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
 }
 
 .bubble-role {
   font-size: 12px;
+  font-weight: 600;
   color: #64748b;
-  margin-bottom: 6px;
+}
+
+.bubble-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.bubble-badge.error {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.bubble-badge.warning {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.bubble-badge.info {
+  background: #e2e8f0;
+  color: #475569;
 }
 
 .bubble-content {
   font-size: 14px;
   line-height: 1.7;
-  color: #1f2937;
+  color: #1e293b;
+  word-break: break-word;
+}
+
+.bubble-content.plain-text {
   white-space: pre-wrap;
 }
 
-.sql-toggle {
-  appearance: none;
-  border: none;
-  background: transparent;
+.markdown-body :deep(p) {
+  margin: 0 0 8px;
+}
+
+.markdown-body :deep(p:last-child) {
+  margin-bottom: 0;
+}
+
+.markdown-body :deep(h1),
+.markdown-body :deep(h2),
+.markdown-body :deep(h3),
+.markdown-body :deep(h4) {
+  margin: 10px 0 6px;
+  font-weight: 700;
+  color: #0f172a;
+  line-height: 1.45;
+}
+
+.markdown-body :deep(h1) {
+  font-size: 17px;
+}
+
+.markdown-body :deep(h2) {
+  font-size: 15px;
+}
+
+.markdown-body :deep(h3),
+.markdown-body :deep(h4) {
+  font-size: 14px;
+}
+
+.markdown-body :deep(ul),
+.markdown-body :deep(ol) {
+  margin: 6px 0 8px;
+  padding-left: 20px;
+}
+
+.markdown-body :deep(li) {
+  margin-bottom: 4px;
+}
+
+.markdown-body :deep(code) {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: #f1f5f9;
+  color: #0f172a;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+}
+
+.markdown-body :deep(pre) {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #0f172a;
+  color: #e2e8f0;
+  overflow-x: auto;
+}
+
+.markdown-body :deep(pre code) {
   padding: 0;
+  background: transparent;
+  color: inherit;
+}
+
+.markdown-body :deep(blockquote) {
+  margin: 8px 0;
+  padding: 6px 12px;
+  border-left: 3px solid #38bdf8;
+  background: #f8fafc;
+  color: #475569;
+}
+
+.markdown-body :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0;
+  font-size: 13px;
+}
+
+.markdown-body :deep(th),
+.markdown-body :deep(td) {
+  border: 1px solid #e2e8f0;
+  padding: 6px 8px;
+  text-align: left;
+}
+
+.markdown-body :deep(th) {
+  background: #f8fafc;
+  font-weight: 600;
+}
+
+.approval-status-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(254, 243, 199, 0.55);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.approval-status-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #92400e;
+}
+
+.approval-status-desc {
+  margin-top: 4px;
   font-size: 12px;
-  color: #2563eb;
-  cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 2px;
+  line-height: 1.6;
+  color: #78350f;
+}
+
+.approval-exec-id {
+  display: inline-block;
+  margin-left: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.approval-status-actions {
+  margin-top: 10px;
+}
+
+.retry-actions {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .assistant-actions {
-  margin-top: 12px;
+  margin-top: 10px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
 }
 
-.sql-toggle,
-.trace-toggle {
+.action-link {
   appearance: none;
   border: none;
   background: transparent;
@@ -1167,21 +1926,18 @@ onBeforeUnmount(() => {
   text-underline-offset: 2px;
 }
 
-.sql-toggle:focus-visible,
-.trace-toggle:focus-visible {
-  border-radius: 6px;
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.25);
+.action-link:hover {
+  color: #1d4ed8;
 }
 
 .trace-chip {
   display: inline-flex;
   align-items: center;
-  height: 24px;
-  padding: 0 10px;
+  height: 22px;
+  padding: 0 9px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.04em;
   background: #e0f2fe;
   color: #0369a1;
 }
@@ -1191,26 +1947,29 @@ onBeforeUnmount(() => {
   color: #166534;
 }
 
+.trace-chip.warning {
+  background: #fef3c7;
+  color: #92400e;
+}
+
 .trace-chip.failure {
   background: #fee2e2;
   color: #b91c1c;
 }
 
 .trace-section {
-  margin-top: 14px;
-  padding: 14px;
-  border-radius: 14px;
-  background:
-    linear-gradient(135deg, rgba(14, 165, 233, 0.12) 0%, rgba(59, 130, 246, 0.06) 48%, rgba(255, 255, 255, 0.92) 100%);
-  border: 1px solid rgba(125, 211, 252, 0.55);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.45);
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.08) 0%, rgba(255, 255, 255, 0.96) 100%);
+  border: 1px solid rgba(125, 211, 252, 0.5);
 }
 
 .trace-panel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 .trace-panel-title {
@@ -1220,7 +1979,7 @@ onBeforeUnmount(() => {
 }
 
 .trace-panel-caption {
-  margin-top: 4px;
+  margin-top: 3px;
   font-size: 12px;
   color: #475569;
 }
@@ -1228,7 +1987,7 @@ onBeforeUnmount(() => {
 .trace-timeline {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .trace-step {
@@ -1252,17 +2011,21 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 0 4px rgba(248, 113, 113, 0.18);
 }
 
-.trace-step.final .trace-marker {
+.trace-step.warning .trace-marker {
+  background: #f59e0b;
+  box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.18);
+}
+
+.trace-step.final.success .trace-marker {
   background: #22c55e;
 }
 
 .trace-card {
   position: relative;
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.9);
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.94);
   border: 1px solid rgba(203, 213, 225, 0.72);
-  box-shadow: 0 8px 20px rgba(148, 163, 184, 0.14);
 }
 
 .trace-card::before {
@@ -1271,7 +2034,7 @@ onBeforeUnmount(() => {
   left: -18px;
   top: 16px;
   width: 2px;
-  height: calc(100% + 12px);
+  height: calc(100% + 10px);
   background: linear-gradient(180deg, rgba(125, 211, 252, 0.72), rgba(148, 163, 184, 0));
 }
 
@@ -1290,9 +2053,9 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 42px;
-  height: 22px;
-  padding: 0 8px;
+  min-width: 40px;
+  height: 20px;
+  padding: 0 7px;
   border-radius: 999px;
   background: #dbeafe;
   color: #1d4ed8;
@@ -1306,7 +2069,20 @@ onBeforeUnmount(() => {
   color: #1e293b;
 }
 
-.trace-attempt {
+.trace-role {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.trace-attempt,
+.trace-duration {
   font-size: 11px;
   color: #64748b;
 }
@@ -1322,65 +2098,168 @@ onBeforeUnmount(() => {
   color: #15803d;
 }
 
+.trace-status.warning {
+  color: #b45309;
+}
+
 .trace-status.failure {
   color: #dc2626;
 }
 
 .trace-content {
-  margin-top: 8px;
+  margin-top: 6px;
   font-size: 12px;
-  line-height: 1.7;
+  line-height: 1.65;
   color: #334155;
   white-space: pre-wrap;
 }
 
+.zero-row-notice {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+  font-size: 12px;
+  color: #475569;
+  line-height: 1.6;
+}
+
 .table-section {
-  margin-top: 14px;
+  margin-top: 12px;
+}
+
+.table-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
 }
 
 .table-title {
   font-size: 12px;
+  font-weight: 600;
   color: #64748b;
-  margin-bottom: 6px;
 }
 
 .result-table {
-  border-radius: 12px;
+  border-radius: 10px;
   overflow: hidden;
-  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
-}
-
-.result-table :deep(.el-table__header-wrapper) {
-  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
 }
 
 .result-table :deep(.el-table__header th) {
-  background: #f1f5f9;
+  background: #f8fafc;
   color: #334155;
   font-weight: 600;
-  border: none;
 }
 
-.result-table :deep(.el-table__body td) {
-  border: none;
+.onboarding-empty {
+  margin: auto;
+  max-width: 680px;
+  padding: 28px 24px;
+  border-radius: 16px;
+  background: linear-gradient(180deg, #f8fafc 0%, #ffffff 100%);
+  border: 1px solid #e2e8f0;
+  text-align: center;
+}
+
+.onboarding-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: #dbeafe;
+  color: #1d4ed8;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.onboarding-title {
+  margin: 12px 0 8px;
+  font-size: 20px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.onboarding-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.7;
   color: #475569;
 }
 
-.result-table :deep(.el-table__row) {
-  background: #ffffff;
+.onboarding-features {
+  margin-top: 14px;
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
-.result-table :deep(.el-table__row:hover) {
-  background: #f8fafc;
+.feature-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 12px;
+}
+
+.sample-section {
+  margin-top: 18px;
+  text-align: left;
+}
+
+.sample-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748b;
+  margin-bottom: 8px;
+}
+
+.sample-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sample-chip {
+  appearance: none;
+  border: 1px solid #dbeafe;
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #ffffff;
+  color: #1e293b;
+  font-size: 12.5px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.18s ease, background 0.18s ease, transform 0.18s ease;
+}
+
+.sample-chip:hover:not(:disabled) {
+  border-color: #3b82f6;
+  background: #eff6ff;
+  transform: translateY(-1px);
+}
+
+.sample-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .loading-tip {
   display: flex;
   align-items: center;
   gap: 8px;
-  color: #64748b;
+  color: #475569;
   font-size: 13px;
-  padding: 6px 8px;
+  padding: 4px 6px 8px;
+}
+
+.stop-button {
+  margin-left: auto;
 }
 
 .loading-spinner {
@@ -1388,30 +2267,40 @@ onBeforeUnmount(() => {
   height: 14px;
   border-radius: 50%;
   border: 2px solid #cbd5e1;
-  border-top-color: #409EFF;
+  border-top-color: #2563eb;
   animation: spin 1s linear infinite;
 }
 
 .chat-input-wrapper {
-  position: sticky;
-  bottom: 0;
-  padding-top: 8px;
+  flex-shrink: 0;
+  padding-top: 10px;
+  border-top: 1px solid #f1f5f9;
+  background: #ffffff;
 }
 
 .chat-input-card {
-  background: #ffffff;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
-  border-radius: 16px;
-  border: none;
+  background: #f8fafc;
+  border-radius: 12px;
+  border: 1px solid #e2e8f0;
 }
 
 .chat-input-card :deep(.el-card__body) {
-  padding: 16px;
+  padding: 12px;
 }
 
 .chat-input-actions {
-  margin-top: 10px;
-  text-align: right;
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.input-options {
+  display: flex;
+  align-items: center;
+  gap: 12px;
 }
 
 .history-mask {
@@ -1421,7 +2310,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 16px;
+  border-radius: 14px;
 }
 
 .history-mask-card {
@@ -1436,24 +2325,32 @@ onBeforeUnmount(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
-  padding: 12px;
+  gap: 12px;
 }
 
-.sql-drawer-title {
-  font-size: 16px;
-  font-weight: 600;
-  color: #0f172a;
-  margin-bottom: 12px;
+.sql-drawer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .sql-block {
-  background: #111827;
+  flex: 1;
+  margin: 0;
+  background: #0f172a;
   color: #e2e8f0;
   padding: 14px;
   border-radius: 12px;
-  font-size: 12px;
-  overflow-x: auto;
-  box-shadow: inset 0 0 0 1px rgba(148, 163, 184, 0.2);
+  font-size: 12.5px;
+  line-height: 1.65;
+  overflow: auto;
+  white-space: pre;
+}
+
+.sql-block.wrap-lines {
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 @keyframes spin {
@@ -1465,12 +2362,13 @@ onBeforeUnmount(() => {
 @media (max-width: 980px) {
   .chat-shell {
     grid-template-columns: 1fr;
-    padding: 10px;
+    grid-template-rows: 1fr auto;
+    padding: 8px;
   }
 
   .history-panel {
     order: 2;
-    max-height: 42vh;
+    max-height: 30vh;
   }
 
   .chat-panel {
@@ -1482,23 +2380,27 @@ onBeforeUnmount(() => {
   }
 
   .bubble {
-    max-width: 88%;
+    max-width: 90%;
   }
 
-  .chat-input-card :deep(.el-card__body) {
-    padding: 12px;
+  .sample-grid {
+    grid-template-columns: 1fr;
   }
 }
 
 @media (max-width: 640px) {
   .chat-shell {
-    gap: 10px;
+    gap: 8px;
   }
 
   .history-panel,
   .chat-panel {
     border-radius: 12px;
     padding: 10px;
+  }
+
+  .onboarding-empty {
+    padding: 18px 14px;
   }
 }
 </style>

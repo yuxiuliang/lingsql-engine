@@ -9,7 +9,25 @@ import {request} from '@/utils/request';
 export interface ChatRequest {
   question: string;
   conversationId?: string;
+  /** 是否要求先经人工审批后再执行 */
+  approvalRequired?: boolean;
 }
+
+/**
+ * 问答执行状态枚举（兼容编排器与接口层返回）。
+ *
+ * @author 余炘洋
+ * @date 2026-12-29
+ */
+export type ChatRunStatus =
+  | 'COMPLETED'
+  | 'SUCCEEDED'
+  | 'DEGRADED'
+  | 'SUCCEEDED_WITH_DEGRADATION'
+  | 'AWAITING_APPROVAL'
+  | 'PENDING_APPROVAL'
+  | 'FAILED'
+  | string;
 
 /**
  * 问答结果定义。
@@ -24,6 +42,10 @@ export interface ChatResult {
   historyId?: number;
   trace?: ChatTraceStep[];
   conversationId?: string;
+  executionId?: string;
+  runStatus?: ChatRunStatus;
+  failureCode?: string;
+  chartOption?: Record<string, unknown> | null;
 }
 
 /**
@@ -38,6 +60,8 @@ export interface ChatTraceStep {
   content: string;
   status: string;
   attempt?: number;
+  role?: string;
+  durationMs?: number;
 }
 
 /**
@@ -69,6 +93,10 @@ export interface ChatHistoryMessage {
   data?: Array<Record<string, unknown>>;
   trace?: ChatTraceStep[];
   createTime?: string;
+  executionId?: string;
+  runStatus?: ChatRunStatus;
+  failureCode?: string;
+  chartOption?: Record<string, unknown> | null;
 }
 
 /**
@@ -99,21 +127,44 @@ export interface ChatHistoryDetail {
   data: Array<Record<string, unknown>>;
   trace?: ChatTraceStep[];
   createTime?: string;
+  executionId?: string;
+  runStatus?: ChatRunStatus;
+  failureCode?: string;
+  chartOption?: Record<string, unknown> | null;
   messages?: ChatHistoryMessage[];
 }
 
 /**
+ * 问答请求控制项。
+ *
+ * @author 余炘洋
+ * @date 2026-12-29
+ */
+export interface AskQuestionOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+const DEFAULT_ASK_TIMEOUT_MS = 90000;
+
+/**
  * 发送问答请求。
  *
- * @param question 问题内容
+ * @param payload 问答请求体
+ * @param options 中止信号与超时控制
  * @return 问答结果
  * @author 余炘洋
  * @date 2026-01-23
  */
-export const askQuestion = async (payload: ChatRequest): Promise<ChatResult> => {
+export const askQuestion = async (
+  payload: ChatRequest,
+  options: AskQuestionOptions = {}
+): Promise<ChatResult> => {
   return request<ChatResult>('/api/v1/chat/ask', {
     method: 'POST',
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal: options.signal,
+    timeoutMs: options.timeoutMs ?? DEFAULT_ASK_TIMEOUT_MS
   });
 };
 
@@ -124,13 +175,18 @@ export const askQuestion = async (payload: ChatRequest): Promise<ChatResult> => 
  * @author 余炘洋
  * @date 2026-01-23
  */
-export const fetchChatHistory = async (params: {page: number; size: number; keyword?: string}): Promise<PageResult<ChatHistoryItem>> => {
+export const fetchChatHistory = async (
+  params: {page: number; size: number; keyword?: string},
+  options: {signal?: AbortSignal} = {}
+): Promise<PageResult<ChatHistoryItem>> => {
   const query = new URLSearchParams({
     page: String(params.page),
     size: String(params.size),
     keyword: params.keyword ? params.keyword : ''
   });
-  return request<PageResult<ChatHistoryItem>>(`/api/v1/chat/history?${query.toString()}`);
+  return request<PageResult<ChatHistoryItem>>(`/api/v1/chat/history?${query.toString()}`, {
+    signal: options.signal
+  });
 };
 
 /**
@@ -141,8 +197,13 @@ export const fetchChatHistory = async (params: {page: number; size: number; keyw
  * @author 余炘洋
  * @date 2026-01-23
  */
-export const fetchChatHistoryDetail = async (id: number): Promise<ChatHistoryDetail> => {
-  return request<ChatHistoryDetail>(`/api/v1/chat/history/${id}`);
+export const fetchChatHistoryDetail = async (
+  id: number,
+  options: {signal?: AbortSignal} = {}
+): Promise<ChatHistoryDetail> => {
+  return request<ChatHistoryDetail>(`/api/v1/chat/history/${id}`, {
+    signal: options.signal
+  });
 };
 
 /**

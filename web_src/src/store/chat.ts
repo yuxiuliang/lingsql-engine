@@ -99,6 +99,19 @@ export const useChatStore = defineStore('chat', {
       if (target) {
         target.question = title;
       }
+    },
+
+    /**
+     * 重置聊天历史缓存（切换租户、退出登录或切换账号时调用，防止旧会话残留）。
+     *
+     * @author 余炘洋
+     * @date 2026-12-29
+     */
+    reset() {
+      this.historyList = [];
+      this.total = 0;
+      this.page = 1;
+      this.keyword = '';
     }
   }
 });

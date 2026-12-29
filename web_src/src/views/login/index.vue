@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import {onBeforeUnmount, onMounted, reactive, ref} from 'vue';
-import {useRouter} from 'vue-router';
+import {computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef} from 'vue';
+import {useRoute, useRouter} from 'vue-router';
 import {ElLoading, ElMessage} from 'element-plus';
 import {useAuthStore} from '@/store/auth';
 import {fetchMenus, login as loginApi} from '@/api/auth';
+import {toCustomerFacingError} from '@/utils/customer-facing-error';
 
 /**
  * 画布背景引用。
@@ -31,8 +32,26 @@ const form = reactive({
   rememberMe: rememberEnabled
 });
 
+const route = useRoute();
 const router = useRouter();
 const authStore = useAuthStore();
+const submitting = shallowRef(false);
+
+const expiredNoticeVisible = computed(() => route.query.reason === 'expired');
+
+const resolveSafeRedirect = (): string => {
+  const raw = route.query.redirect;
+  if (
+    typeof raw === 'string' &&
+    raw.startsWith('/') &&
+    !raw.startsWith('//') &&
+    !raw.startsWith('/login') &&
+    !raw.startsWith('/password-change')
+  ) {
+    return raw;
+  }
+  return '/chat';
+};
 
 /**
  * 提交登录表单并写入缓存。
@@ -41,6 +60,9 @@ const authStore = useAuthStore();
  * @date 2026-01-23
  */
 const handleLogin = async () => {
+  if (submitting.value) {
+    return;
+  }
   if (!form.tenantId.trim()) {
     ElMessage.warning('请输入租户 ID');
     return;
@@ -53,6 +75,7 @@ const handleLogin = async () => {
     ElMessage.warning('请输入密码');
     return;
   }
+  submitting.value = true;
   const loadingService = ElLoading.service({
     fullscreen: true,
     text: '正在登录...',
@@ -79,15 +102,21 @@ const handleLogin = async () => {
       await router.replace('/password-change');
       return;
     }
-    const menus = await fetchMenus();
-    authStore.setMenus(menus);
+    try {
+      const menus = await fetchMenus();
+      authStore.setMenus(menus);
+    } catch {
+      // 菜单加载失败时不阻断登录，进入系统后可在侧栏点击重试
+    }
     ElMessage.success('登录成功');
-    await router.push('/chat');
-  } catch (error: any) {
+    await router.push(resolveSafeRedirect());
+  } catch (error: unknown) {
     authStore.logout();
-    ElMessage.error(error?.message || '登录失败');
+    const rawMessage = error instanceof Error ? error.message : '登录失败';
+    ElMessage.error(toCustomerFacingError(rawMessage));
   } finally {
     loadingService.close();
+    submitting.value = false;
   }
 };
 
@@ -256,6 +285,9 @@ let stopCanvas: (() => void) | null = null;
 
 onMounted(() => {
   stopCanvas = initCanvas();
+  if (expiredNoticeVisible.value) {
+    ElMessage.warning('登录状态已过期，请重新登录');
+  }
 });
 
 onBeforeUnmount(() => {
@@ -319,13 +351,29 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="card-right">
-            <el-form label-position="top">
+            <el-alert
+              v-if="expiredNoticeVisible"
+              class="expired-alert"
+              type="warning"
+              show-icon
+              :closable="false"
+              title="登录状态已过期，请重新登录"
+            />
+            <el-form label-position="top" @submit.prevent="handleLogin">
               <el-form-item label="租户 ID">
-                <el-input v-model="form.tenantId" placeholder="请输入租户 ID" class="form-input"/>
+                <el-input
+                  v-model="form.tenantId"
+                  placeholder="请输入租户 ID"
+                  class="form-input"
+                />
                 <div class="form-tip">必填，用于租户隔离与安全审计。</div>
               </el-form-item>
               <el-form-item label="用户名">
-                <el-input v-model="form.username" placeholder="请输入用户名" class="form-input"/>
+                <el-input
+                  v-model="form.username"
+                  placeholder="请输入用户名"
+                  class="form-input"
+                />
               </el-form-item>
               <el-form-item label="密码">
                 <el-input
@@ -340,7 +388,15 @@ onBeforeUnmount(() => {
               <div class="login-actions">
                 <el-checkbox v-model="form.rememberMe" label="记住我"/>
               </div>
-              <el-button type="primary" class="login-button" @click="handleLogin">登录</el-button>
+              <el-button
+                type="primary"
+                native-type="submit"
+                class="login-button"
+                :loading="submitting"
+                :disabled="submitting"
+              >
+                登录
+              </el-button>
             </el-form>
           </div>
         </div>
@@ -479,6 +535,10 @@ onBeforeUnmount(() => {
   border-radius: 18px;
   padding: 18px;
   box-shadow: inset 0 0 0 1px rgba(148, 163, 184, 0.08);
+}
+
+.expired-alert {
+  margin-bottom: 12px;
 }
 
 .form-input :deep(.el-input__wrapper) {
