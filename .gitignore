@@ -1,13 +1,17 @@
 *.iml
 .gradle
 .idea
+.vscode/
 build/
 out/
 **/node_modules/
 target/
 /.m2/
 .DS_Store
+Thumbs.db
 *.log
+*.tmp
+*.swp
 **/package-lock.json
 !web_src/package-lock.json
 **/.env.development

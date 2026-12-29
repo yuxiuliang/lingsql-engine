@@ -1,7 +1,7 @@
 # LingSQL SLO 与错误预算运行手册
 
-> 版本：v2.0
-> 更新日期：2026-08-15
+> 版本：v2.1
+> 更新日期：2026-10-31
 > 适用对象：SRE、运维值班、发布负责人
 
 ## 1. 证据边界
@@ -78,13 +78,13 @@ bash scripts/ops/slo_error_budget_report.sh
 
 ## 5. 候选受控负载与 SLO
 
-候选负载访问 `GET /api/v1/admin/runtime/fingerprint`，而不是静态页面。该路径至少覆盖 Bearer 认证、系统租户校验、控制库/Flyway 版本读取和激活模型路由指纹。负载脚本支持可选的 `ACCESS_TOKEN` 与 `TENANT_ID`，后者作为 `X-Tenant-Id` 发送。
+候选负载访问 `GET /api/v1/admin/runtime/fingerprint?modelTenantId=<pilotTenantId>`，而不是静态页面（`modelTenantId` 为必填查询参数，缺省会返回 HTTP 400）。该路径至少覆盖 Bearer 认证、系统租户校验、控制库/Flyway 版本读取和激活模型路由指纹。负载脚本支持可选的 `ACCESS_TOKEN` 与 `TENANT_ID`，后者作为 `X-Tenant-Id` 发送。
 
 ```bash
 ACCESS_TOKEN="$RELEASE_GATE_CONTROL_TOKEN" \
 TENANT_ID="$CONTROL_TENANT_ID" \
 BASE_URL=http://127.0.0.1:28080 \
-TARGET_PATH=/api/v1/admin/runtime/fingerprint \
+TARGET_PATH="/api/v1/admin/runtime/fingerprint?modelTenantId=${MODEL_ROUTE_TENANT_ID}" \
 TOTAL_REQUESTS=200 CONCURRENCY=20 \
 REPORT_FILE=./reports/candidate_controlled_load.md \
 bash scripts/ops/reliability_baseline.sh
@@ -102,7 +102,7 @@ SLO_EXPECTED_BUILD_COMMIT=<40位小写GitSHA> \
 SLO_EXPECTED_SLOT=green \
 SLO_EXPECTED_RELEASE_ID=<release-id> \
 SLO_EXPECTED_CANDIDATE_BASE_URL=http://127.0.0.1:28080 \
-SLO_CONTROLLED_LOAD_PATH=/api/v1/admin/runtime/fingerprint \
+SLO_CONTROLLED_LOAD_PATH="/api/v1/admin/runtime/fingerprint?modelTenantId=${MODEL_ROUTE_TENANT_ID}" \
 SLO_CONTROLLED_LOAD_REPORT_FILE=./reports/candidate_controlled_load.md \
 REPORT_FILE=./reports/candidate_slo.md \
 bash scripts/ops/slo_error_budget_report.sh

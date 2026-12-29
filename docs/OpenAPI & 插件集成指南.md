@@ -1,9 +1,9 @@
 # LingSQL Engine OpenAPI & 插件集成指南
 
-> **当前状态说明（2026-08-15）**：本文保留部分目标 API 和 SDK 设计供架构评审，不代表对应 SDK、插件安装器或远程插件已经发布。当前正式实现边界以 `README.md` 和 [Agent 插件底座架构](Agent插件底座架构.md) 为准。项目只维护 Java 后端和 TypeScript/Vue 管理端，不提供 Python SDK。
+> **当前状态说明（2026-10-31）**：本文同步当前已落地的 HTTP API 契约；第 7–9 章仍保留部分目标 SDK、第三方打包插件和通用 Webhook 事件总线设计供架构评审，不代表对应 SDK、插件安装器或事件总线已经发布。当前正式实现边界以 `README.md` 和 [Agent 插件底座架构](Agent插件底座架构.md) 为准。项目只维护 Java 后端和 TypeScript/Vue 管理端，不提供 Python SDK。
 
-> **版本**: v1.0
-> **更新日期**: 2026-01-29
+> **版本**: v1.1
+> **更新日期**: 2026-10-31
 > **文档状态**: 正式发布
 > **适用对象**: 前端开发者、第三方集成商、插件开发者、API 用户
 
@@ -80,47 +80,60 @@ graph TB
 | 模块 | 路径前缀 | 说明 | 权限要求 |
 |------|----------|------|----------|
 | **认证** | `/api/v1/auth` | 登录、登出、刷新 Token | 公开 / 已认证 |
-| **对话** | `/api/v1/chat` | 核心问答、历史记录、长期记忆 | 已认证 + API 权限 |
+| **对话与记忆** | `/api/v1/chat` | 核心问答、历史记录、长期记忆与候选确认 | 已认证 + API 权限 |
 | **元数据** | `/api/v1/admin/metadata` | Schema 管理、AI 建议 | 管理员 |
-| **租户管理** | `/api/v1/admin/tenants` | 租户 CRUD | 系统管理员 |
-| **用户管理** | `/api/v1/admin/users` | 用户 CRUD | 管理员 |
-| **角色管理** | `/api/v1/admin/roles` | 角色 CRUD | 管理员 |
-| **权限管理** | `/api/v1/admin/permissions` | 权限配置 | 系统管理员 |
-| **计费管理** | `/api/v1/admin/billing` | 策略、定价配置 | 系统管理员 |
-| **审计日志** | `/api/v1/admin/audit` | 操作日志查询 | 管理员 |
-| **运行配置** | `/api/v1/admin/config` | 系统运行配置 | 系统管理员 |
-| **收益仪表盘** | `/api/v1/admin/profit` | 收益统计分析 | 系统管理员 |
+| **租户管理** | `/api/v1/admin/tenants` | 租户 READY 开户、生命周期治理、通知通道与插件授权 | 系统管理员 |
+| **模型与路由** | `/api/v1/admin/model`、`/api/v1/admin/tenant-model-routes` | 模型探测/启停/健康、租户模型显式授权路由 | 系统管理员 |
+| **试点就绪** | `/api/v1/admin/tenant-readiness` | 租户首问五项只读门禁检查 | 系统管理员 |
+| **人工审批** | `/api/v1/admin/agent-approvals` | 审批节点查询、裁决与受控续跑 | 系统管理员 |
+| **知识库管理** | `/api/v1/admin/knowledge-documents` | 租户知识文档 CRUD、发布、归档与索引同步 | 管理员 |
+| **记忆治理** | `/api/v1/admin/agent-memories` | 租户程序记忆与用户永久记忆治理、候选审核、导出与清除 | 管理员 |
+| **插件治理** | `/api/v1/admin/plugins` | 插件目录查询与租户授权管理 | 系统管理员 |
+| **数字员工** | `/api/v1/admin/digital-employees` | 定时问数订阅、执行日志与投递诊断 | 管理员 |
+| **组织与菜单** | `/api/v1/admin/org`、`/api/v1/admin/menus` | 组织架构关系治理、菜单规则与发布单 | 管理员 |
+| **用户管理** | `/api/v1/admin/users` | 用户 CRUD、重置密码与数据范围发布 | 管理员 |
+| **角色管理** | `/api/v1/admin/roles` | 角色 CRUD 与数据范围发布 | 管理员 |
+| **权限管理** | `/api/v1/admin/permissions` | 权限目录与租户权限池配置 | 系统管理员 |
+| **套餐管理** | `/api/v1/admin/plans` | 商业套餐 CRUD | 系统管理员 |
+| **计费管理** | `/api/v1/admin/billing` | 策略、定价覆盖、对账日志、供应商账单、UNKNOWN 裁决与验收回执 | 系统管理员 |
+| **审计日志** | `/api/v1/admin/audit` | 操作日志、SQL 日志、Token 看板与 Excel 导出 | 管理员 |
+| **运行配置** | `/api/v1/admin/config`、`/api/v1/config` | 数据源/模型/语义/Join 规则与聊天运行时配置 | 管理员 / 已认证 |
+| **收益仪表盘** | `/api/v1/admin/dashboard` | 活跃度、准确率趋势与模型成本分析 | 系统管理员 |
 
 ### 1.4 控制器清单
 
-系统共包含 **24 个 REST 控制器**（含基础控制器与 SPA 入口），覆盖认证、问数、管理后台与运营治理：
+系统共包含 **28 个 Web 控制器类**（26 个 `@RestController` + `AdminSpaController` SPA 路由入口 + 抽象 `BaseController`），覆盖认证、问数、记忆、审批、知识库、数字员工、管理后台与运营治理：
 
 ```java
 // 控制器清单（源自 com.lingsql.web 包）
-├── AuthController          // 认证相关
-├── ChatController          // 核心问答
-├── MetadataController      // 元数据管理
-├── TenantAdminController   // 租户管理
-├── TenantReadinessAdminController // 租户开通就绪
+├── AuthController                  // 认证、强制改密与菜单树
+├── ChatController                  // 核心问答与会话历史
+├── AgentMemoryController           // 用户长期记忆、候选提炼/确认与导出
+├── AgentMemoryAdminController      // 管理端长期记忆治理、审核与清除
+├── AgentApprovalAdminController    // 人工审批查询、裁决与受控续跑
+├── AgentPluginAdminController      // 插件目录与租户插件授权治理
+├── KnowledgeDocumentAdminController // 租户知识库文档管理、发布与归档
+├── DigitalEmployeeAdminController  // 数字员工订阅、执行与投递诊断
+├── MetadataController              // 元数据字典与 AI 语义建议
+├── TenantAdminController           // 租户 READY 开户、生命周期与通知通道
+├── TenantReadinessAdminController  // 租户首问五项就绪门禁
 ├── TenantModelRouteAdminController // 租户模型授权路由
-├── UserAdminController     // 用户管理
-├── RoleAdminController     // 角色管理
-├── PermissionAdminController // 权限管理
-├── MenuAdminController     // 菜单治理与发布
-├── OrganizationAdminController // 组织架构
-├── BillingAdminController  // 计费管理
-├── PlanAdminController     // 套餐管理
-├── AuditLogController      // 审计日志
-├── RuntimeAdminController  // 运行时治理
-├── AgentPluginAdminController // 插件治理
-├── DigitalEmployeeAdminController // 数字员工
-├── AdminController         // 通用管理
-├── AdminConfigController   // 配置管理
-├── RuntimeConfigController // 运行时配置
-├── ExperiencePolicyController // 体验策略
-├── ProfitDashboardController  // 收益仪表盘
-├── AdminSpaController      // 管理端 SPA 入口
-└── BaseController          // 基础控制器
+├── UserAdminController             // 用户管理与数据范围发布
+├── RoleAdminController             // 角色管理与数据范围发布
+├── PermissionAdminController       // 权限目录与租户权限池
+├── MenuAdminController             // 菜单治理与发布
+├── OrganizationAdminController     // 组织架构与关系执行治理
+├── BillingAdminController          // 计费策略、覆盖、对账、供应商账单、UNKNOWN 裁决与验收回执
+├── PlanAdminController             // 套餐管理
+├── AuditLogController              // 审计日志、SQL 日志、Token 看板与 Excel 导出
+├── RuntimeAdminController          // 发布候选运行指纹
+├── AdminController                 // 模型探测/启停/健康、Schema 同步与语义缓存刷新
+├── AdminConfigController           // 数据源/模型/语义字典/Join 规则配置
+├── RuntimeConfigController         // 聊天运行时配置
+├── ExperiencePolicyController      // 体验账号策略
+├── ProfitDashboardController       // 收益与成本仪表盘
+├── AdminSpaController              // 管理端 SPA 路由转发入口
+└── BaseController                  // 基础控制器（安全租户解析）
 ```
 
 ---
@@ -325,7 +338,7 @@ X-Refresh-Token: {refreshToken}
 
 **接口说明**：核心 Text-to-SQL 问答接口
 
-**请求**：
+**请求**（源自 `ChatRequest.java`）：
 
 ```http
 POST /api/v1/chat/ask
@@ -335,49 +348,65 @@ Content-Type: application/json
 
 {
   "question": "查询本月销售额超过10万的产品",
-  "sessionId": "session_abc123",      // 可选，会话ID
-  "modelName": "QWEN-PLUS",           // 可选，指定模型
-  "options": {                        // 可选，高级选项
-    "maxTokens": 4096,
-    "temperature": 0.7,
-    "enableCache": true,
-    "executeQuery": true              // 是否执行SQL
-  }
+  "conversationId": "conv_abc123",
+  "approvalRequired": false
 }
 ```
 
-**响应**：
+- `question`：必填，非空字符串，受 `lingsql.chat.max-question-length` 限制（默认 2000 字符）。
+- `conversationId`：可选，多轮会话标识（最长 64 字符）；为空时由服务端生成。
+- `approvalRequired`：可选布尔值；为 `true` 时只创建人工审批节点并返回 `runStatus="AWAITING_APPROVAL"`，审批通过前不调用模型、不执行 SQL。
+
+**响应**（源自 `ChatResult.java` 与 `ChatTraceStep.java`）：
 
 ```json
 {
   "code": 200,
   "message": "success",
+  "requestId": "req_xyz789",
   "data": {
-    "requestId": "req_xyz789",
-    "sessionId": "session_abc123",
-    "question": "查询本月销售额超过10万的产品",
-    "sql": "SELECT product_name, SUM(amount) AS total_sales FROM orders WHERE MONTH(order_date) = MONTH(CURDATE()) GROUP BY product_name HAVING total_sales > 100000",
-    "explanation": "这条SQL查询本月销售额超过10万元的产品...",
-    "result": {
-      "columns": ["product_name", "total_sales"],
-      "rows": [
-        ["产品A", 150000],
-        ["产品B", 120000]
-      ],
-      "rowCount": 2,
-      "truncated": false
+    "answer": "本月销售额超过 10 万元的产品共有 2 个，分别是产品A（150,000）和产品B（120,000）。",
+    "data": [
+      {"product_name": "产品A", "total_sales": 150000},
+      {"product_name": "产品B", "total_sales": 120000}
+    ],
+    "sql": "SELECT product_name, SUM(amount) AS total_sales FROM orders WHERE tenant_id = 'tenant_001' GROUP BY product_name HAVING total_sales > 100000 LIMIT 100",
+    "historyId": 1001,
+    "conversationId": "conv_abc123",
+    "executionId": "exec_01JXYZ",
+    "runStatus": "COMPLETED",
+    "failureCode": null,
+    "chartOption": {
+      "title": {"text": "查询本月销售额超过10万的产品"},
+      "xAxis": {"type": "category", "data": ["产品A", "产品B"]},
+      "yAxis": {"type": "value"},
+      "series": [{"name": "total_sales", "type": "bar", "data": [150000, 120000]}]
     },
-    "tokenUsage": {
-      "promptTokens": 256,
-      "completionTokens": 128,
-      "totalTokens": 384
-    },
-    "costAmount": 768,
-    "modelName": "QWEN-PLUS",
-    "executionTime": 1234
+    "trace": [
+      {
+        "type": "ACTION",
+        "title": "生成候选 SQL",
+        "content": "SQL 架构师已完成首轮 SQL 生成",
+        "status": "SUCCESS",
+        "attempt": 1,
+        "role": "SQL_ARCHITECT",
+        "durationMs": 420
+      },
+      {
+        "type": "FINAL",
+        "title": "生成业务答复",
+        "content": "业务分析师已完成结果汇总",
+        "status": "SUCCESS",
+        "attempt": 1,
+        "role": "BUSINESS_ANALYST",
+        "durationMs": 310
+      }
+    ]
   }
 }
 ```
+
+> `chartOption` 仅在租户于插件治理页显式授权 `chart_mapper` 且结果满足绘图条件时返回，否则为 `null`；`trace` 仅包含公开角色、轮次、阶段与耗时，不暴露原始模型 CoT、完整 Prompt 或底层数据库异常。
 
 #### 3.1.2 查询历史记录列表
 
@@ -396,25 +425,26 @@ Authorization: Bearer {accessToken}
 | `size` | int | 否 | 每页条数，默认 10 |
 | `keyword` | string | 否 | 关键词搜索 |
 
-**响应**：
+**响应**（统一分页结构 `PageResult<ChatHistoryView>`）：
 
 ```json
 {
   "code": 200,
   "message": "success",
   "data": {
-    "total": 100,
-    "page": 1,
-    "size": 10,
-    "pages": 10,
-    "records": [
+    "list": [
       {
         "id": 1001,
+        "conversationId": "conv_abc123",
         "question": "查询本月销售额",
-        "createTime": "2026-01-29T10:30:00Z",
-        "modelName": "QWEN-PLUS"
+        "answer": "本月总销售额为...",
+        "sql": "SELECT SUM(amount) FROM orders LIMIT 100",
+        "createTime": "2026-10-31T10:30:00"
       }
-    ]
+    ],
+    "total": 100,
+    "page": 1,
+    "size": 10
   }
 }
 ```
@@ -428,7 +458,7 @@ GET /api/v1/chat/history/{id}
 Authorization: Bearer {accessToken}
 ```
 
-**响应**：
+**响应**（`ChatHistoryDetailView`）：
 
 ```json
 {
@@ -436,13 +466,17 @@ Authorization: Bearer {accessToken}
   "message": "success",
   "data": {
     "id": 1001,
+    "conversationId": "conv_abc123",
     "question": "查询本月销售额",
-    "sql": "SELECT SUM(amount) FROM orders WHERE MONTH(order_date) = MONTH(CURDATE())",
-    "explanation": "...",
-    "result": { ... },
-    "tokenUsage": { ... },
-    "costAmount": 512,
-    "createTime": "2026-01-29T10:30:00Z"
+    "answer": "本月总销售额为...",
+    "sql": "SELECT SUM(amount) FROM orders LIMIT 100",
+    "data": [{"total_sales": 270000}],
+    "trace": [],
+    "createTime": "2026-10-31T10:30:00",
+    "messages": [
+      {"role": "user", "content": "查询本月销售额", "createTime": "2026-10-31T10:30:00"},
+      {"role": "assistant", "content": "本月总销售额为...", "sql": "...", "data": [], "trace": [], "createTime": "2026-10-31T10:30:01"}
+    ]
   }
 }
 ```
@@ -565,7 +599,19 @@ DELETE /api/v1/chat/memories/{id}
 Authorization: Bearer {accessToken}
 ```
 
-#### 3.2.5 管理端长期记忆治理
+#### 3.2.5 我的记忆候选提取、审核与隐私导出
+
+```http
+GET  /api/v1/chat/memories/candidates
+POST /api/v1/chat/memories/candidates/extract
+POST /api/v1/chat/memories/candidates/{id}/approve
+POST /api/v1/chat/memories/candidates/{id}/reject
+GET  /api/v1/chat/memories/export
+```
+
+`POST /api/v1/chat/memories/candidates/extract` 支持可选入参 `{ "conversationId": "...", "sourceRef": "...", "maxCandidates": 5 }`；候选以 `CANDIDATE` 状态落库且默认不生效，需经用户确认（`approve`）或管理端批准后另建生效记录。
+
+#### 3.2.6 管理端长期记忆治理
 
 治理接口需要 `ADMIN:MEMORY:READ` / `ADMIN:MEMORY:WRITE` 权限，租户管理员只能操作本租户，系统管理员可跨租户；全部操作进入审计。
 
@@ -574,9 +620,14 @@ GET    /api/v1/admin/agent-memories?tenantId={tenantId}&userId={userId}&tier=PER
 POST   /api/v1/admin/agent-memories
 PUT    /api/v1/admin/agent-memories/{id}?tenantId={tenantId}
 DELETE /api/v1/admin/agent-memories/{id}?tenantId={tenantId}
+GET    /api/v1/admin/agent-memories/candidates?tenantId={tenantId}&userId={userId}
+POST   /api/v1/admin/agent-memories/candidates/{id}/approve?tenantId={tenantId}
+POST   /api/v1/admin/agent-memories/candidates/{id}/reject?tenantId={tenantId}
+DELETE /api/v1/admin/agent-memories/{id}/purge?tenantId={tenantId}
+GET    /api/v1/admin/agent-memories/export?tenantId={tenantId}&userId={userId}
 ```
 
-写入程序记忆时 `tier` 使用 `PROCEDURAL` 且不能携带 `userId`；代用户写入永久记忆时 `tier` 使用 `PERMANENT` 并必须携带 `userId`。
+写入程序记忆时 `tier` 使用 `PROCEDURAL` 且不能携带 `userId`；代用户写入永久记忆时 `tier` 使用 `PERMANENT` 并必须携带 `userId`。`/{id}/purge` 为彻底物理清除接口（不可恢复）。
 
 ---
 
@@ -801,7 +852,23 @@ Authorization: Bearer {accessToken}
 
 `V20260815_09` 之前产生的历史调用不会依据当前模型配置做不可信回填，新增字段保持 `null` 且 `identityComplete=false`；升级后新调用若缺少配置 ID、模型版本或合法 SHA-256 路由指纹，会在出站前失败关闭。
 
-#### 4.2.9 配置租户模型授权路由
+#### 4.2.9 供应商账单、UNKNOWN 工作台、对账日志与商用就绪
+
+均仅允许平台系统管理员访问（读接口要求 `ADMIN:BILLING:READ`，写接口要求 `ADMIN:BILLING:WRITE`）：
+
+```http
+POST /api/v1/admin/billing/vendor-bills/import
+GET  /api/v1/admin/billing/vendor-bills?tenantId=&providerName=&matchState=&externalBillId=&page=1&size=10
+GET  /api/v1/admin/billing/invocations/unknown?tenantId=&providerName=&page=1&size=10
+GET  /api/v1/admin/billing/reconcile/logs?tenantId=&requestId=&status=&startTime=&endTime=&page=1&size=10
+PUT  /api/v1/admin/billing/reconcile/logs/{id}/resolve
+GET  /api/v1/admin/billing/readiness/snapshot?windowHours=24
+```
+
+- `vendor-bills/import` 接收 `{ "csv": "..." }`，按 `(providerName, externalBillId)` 幂等去重、自动匹配物理调用并仅向审计日志写入 CSV 摘要与计数。
+- `invocations/unknown` 分页返回待裁决的 `UNKNOWN` 物理调用，供管理端结合供应商账单证据摘要后调用 `PUT /api/v1/admin/billing/invocations/{invocationId}/resolve`。
+
+#### 4.2.10 配置租户模型授权路由
 
 物理模型配置不是全租户默认可用资源。系统管理员必须为每个业务租户显式替换完整授权集合：
 
@@ -834,7 +901,7 @@ Authorization: Bearer {systemAdminToken}
 
 返回的 `activeModels` 和 `modelRouteFingerprint` 只描述该租户的授权路由；40 题证据中的每次物理调用指纹必须与其一致。响应同时返回非敏感的 `slot` 与 `releaseId`，发布流程必须使用切流前冻结的期望值从公网地址复核这两个字段，不能用部署机当前状态替代运行实例自报身份。
 
-#### 4.2.10 查询租户首问就绪状态
+#### 4.2.11 查询租户首问就绪状态
 
 READY 开户回执只证明登录、计费和数据源前置事实已经提交，不能作为可以开始真实问数的依据。系统管理员应在 Schema 同步和模型授权完成后查询统一门禁：
 
@@ -928,20 +995,25 @@ Content-Type: application/json
 {
   "tenantId": "tenant_001",
   "tableName": "orders",
-  "columnName": "status"
+  "fields": [
+    {"name": "status", "comment": "状态码"}
+  ]
 }
 ```
 
-**响应**：
+**响应**（源自 `AiSuggestResponse.java`）：
 
 ```json
 {
   "code": 200,
   "message": "success",
   "data": {
-    "suggestedComment": "订单状态枚举字段，可能值包括：待处理、处理中、已完成、已取消",
-    "confidence": 0.85,
-    "reasoning": "基于字段名和数据分布推断..."
+    "suggestions": [
+      {
+        "columnName": "status",
+        "comment": "订单状态枚举字段，建议明确各数值对应业务含义"
+      }
+    ]
   }
 }
 ```
@@ -1025,6 +1097,50 @@ Content-Type: application/json
 
 管理端 SPA 提供 `/plugin` 插件治理页面（菜单权限 `MENU:ADMIN:PLUGIN`）：上半部分是插件目录，下半部分按租户切换查看授权状态并提供授权开关；系统插件行固定显示“系统插件固定调用”，不接受开关操作。
 
+### 4.6 人工审批管理
+
+仅对平台系统管理员开放，分别要求 `ADMIN:APPROVAL:READ` / `ADMIN:APPROVAL:WRITE` 权限：
+
+```http
+GET  /api/v1/admin/agent-approvals?tenantId={tenantId}&status={PENDING|APPROVED|REJECTED}
+POST /api/v1/admin/agent-approvals/{id}/decide
+POST /api/v1/admin/agent-approvals/{id}/resume
+```
+
+- `AgentApprovalView` 返回 `id`、`tenantId`、`executionId`、`stage`、`status`、`approverId`、`comment`、`createdAt`、`decidedAt`，以及脱敏提问摘要 `questionSummary`、已续跑标记 `resumed` 与 `resumedAt`。
+- 续跑只能从审批通过（`APPROVED`）的节点发起，同一执行只允许续跑一次，并重新完整经过 `SqlGuardedQueryExecutor` 安全查询链。
+
+### 4.7 知识库文档管理
+
+需要 `ADMIN:KNOWLEDGE:READ` / `ADMIN:KNOWLEDGE:WRITE` 权限（租户管理员仅限本租户，平台系统管理员可指定 `tenantId`），对应管理端 `/knowledge` 页面（菜单权限 `MENU:ADMIN:KNOWLEDGE`）：
+
+```http
+GET    /api/v1/admin/knowledge-documents?tenantId={tenantId}&status={DRAFT|PUBLISHED|ARCHIVED}&keyword=&page=1&size=20
+POST   /api/v1/admin/knowledge-documents
+PUT    /api/v1/admin/knowledge-documents/{id}
+POST   /api/v1/admin/knowledge-documents/{id}/publish
+POST   /api/v1/admin/knowledge-documents/{id}/archive
+DELETE /api/v1/admin/knowledge-documents/{id}
+```
+
+- 新建与编辑请求体：`{ "tenantId": "...", "title": "销售口径说明", "content": "...", "source": "财务部制度", "version": "1.0" }`（新建初始状态为 `DRAFT`）。
+- 仅 `PUBLISHED` 状态且携带非空版本与来源的文档会进入 `knowledge_retrieve` 检索范围（租户须同时在 `/plugin` 显式授权 `knowledge_retrieve`）；发布时同步触发向量索引构建（若已启用向量库），归档或删除时清理旧向量分块。
+
+### 4.8 数字员工管理
+
+需要 `ADMIN:DIGITAL_EMPLOYEE:READ` / `WRITE` / `RUN` 权限：
+
+```http
+GET    /api/v1/admin/digital-employees?tenantId=&keyword=&status=
+GET    /api/v1/admin/digital-employees/{id}
+POST   /api/v1/admin/digital-employees
+PUT    /api/v1/admin/digital-employees/{id}
+DELETE /api/v1/admin/digital-employees/{id}
+POST   /api/v1/admin/digital-employees/{id}/run
+GET    /api/v1/admin/digital-employees/runs?tenantId=&employeeId=&triggerSource=&success=&page=1&size=10
+GET    /api/v1/admin/digital-employees/overview?tenantId=&windowHours=24
+```
+
 ---
 
 ## 5. 错误码字典
@@ -1039,6 +1155,7 @@ public enum ErrorCode {
     UNAUTHORIZED(401, "未登录或登录已过期"),
     FORBIDDEN(403, "无权限访问"),
     NOT_FOUND(404, "资源不存在"),
+    METHOD_NOT_SUPPORTED(405, "请求方法不支持"),
     CONFLICT(409, "资源冲突"),
     TOO_MANY_REQUESTS(429, "请求过于频繁"),
     BUSINESS_ERROR(600, "业务处理失败"),
@@ -1047,17 +1164,26 @@ public enum ErrorCode {
     ROLE_NOT_FOUND(603, "角色不存在"),
     MODEL_NOT_FOUND(604, "模型不存在"),
     MODEL_UNAVAILABLE(605, "模型不可用"),
+    TENANT_DB_CONFIG_NOT_FOUND(606, "租户数据源配置不存在"),
+    ORG_UNIT_NOT_FOUND(607, "组织节点不存在"),
+    ORG_UNIT_TYPE_NOT_FOUND(608, "组织类型不存在"),
+    ORG_RELATION_NOT_FOUND(609, "组织关系不存在"),
     CONFIG_INVALID(610, "配置错误"),
+    ORG_RELATION_EXECUTION_NOT_FOUND(611, "组织关系执行项不存在"),
+    MENU_NOT_FOUND(612, "菜单不存在"),
     SECURITY_VIOLATION(620, "安全校验失败"),
     SQL_INVALID(621, "SQL 校验失败"),
     DATA_SCOPE_INVALID(622, "数据权限规则错误"),
+    SECURITY_WRITE_BLOCKED(623, "写操作已被安全策略拦截"),
+    SECURITY_TENANT_SCOPE_BLOCKED(624, "跨租户访问已被安全策略拦截"),
+    SECURITY_ALLOWLIST_BLOCKED(625, "非白名单访问已被安全策略拦截"),
     BILLING_INVALID(630, "计费配置错误"),
     BILLING_BALANCE_INSUFFICIENT(631, "余额不足"),
     BILLING_QUOTA_EXCEEDED(632, "限额触发"),
     BILLING_PLAN_CONFLICT(633, "套餐冲突"),
     AUTH_INVALID(640, "认证失败"),
     TOKEN_INVALID(641, "Token 无效"),
-    SYSTEM_ERROR(500, "系统异常，请稍后再试")
+    SYSTEM_ERROR(500, "系统异常，请稍后再试");
 }
 ```
 
@@ -1128,12 +1254,12 @@ interface ApiResponse<T> {
 ### 6.2 分页响应格式
 
 ```typescript
+// 源自 PageResult.java
 interface PageResult<T> {
+  list: T[];             // 数据列表
   total: number;         // 总记录数
   page: number;          // 当前页码
   size: number;          // 每页条数
-  pages: number;         // 总页数
-  records: T[];          // 数据列表
 }
 ```
 
@@ -1798,7 +1924,7 @@ async function callApi<T>(request: () => Promise<T>): Promise<T> {
 
 ### Q2: Token 过期后如何处理？
 
-- Access Token 默认 2 小时过期
+- Access Token 默认 24 小时过期（可通过 `LINGSQL_JWT_TTL` 调整；首次登录强制改密受限 Token 默认 10 分钟）
 - 使用 Refresh Token 调用 `/api/v1/auth/refresh` 获取新 Token
 - Refresh Token 默认 7 天过期，过期后需重新登录
 
@@ -1879,6 +2005,27 @@ async function callApi<T>(request: () => Promise<T>): Promise<T> {
 | POST | `/api/v1/admin/metadata/field` | 更新字段注释 | ADMIN:METADATA:WRITE |
 | PUT | `/api/v1/admin/metadata/isolated` | 更新隔离字段 | ADMIN:METADATA:WRITE |
 | POST | `/api/v1/admin/metadata/ai-suggest` | AI 语义解析 | ADMIN:METADATA:AI |
+| **长期记忆与候选** |
+| GET/POST | `/api/v1/chat/memories` | 查询或写入我的永久记忆 | API:CHAT:MEMORY:READ/WRITE |
+| PUT/DELETE | `/api/v1/chat/memories/{id}` | 纠正或撤销我的永久记忆 | API:CHAT:MEMORY:WRITE |
+| GET/POST | `/api/v1/chat/memories/candidates`、`/extract` | 查询或从会话提炼我的记忆候选 | API:CHAT:MEMORY:READ/WRITE |
+| POST | `/api/v1/chat/memories/candidates/{id}/approve`、`/reject` | 采纳或拒绝我的记忆候选 | API:CHAT:MEMORY:WRITE |
+| GET | `/api/v1/chat/memories/export` | 导出我的长期记忆与候选 | API:CHAT:MEMORY:READ |
+| GET/POST/PUT/DELETE | `/api/v1/admin/agent-memories`、`/{id}`、`/{id}/purge` | 管理端长期记忆查询、维护、候选审核、导出与清除 | ADMIN:MEMORY:READ/WRITE |
+| **人工审批** |
+| GET | `/api/v1/admin/agent-approvals` | 查询人工审批节点列表 | ADMIN:APPROVAL:READ + 系统管理员 |
+| POST | `/api/v1/admin/agent-approvals/{id}/decide` | 审批通过或驳回 | ADMIN:APPROVAL:WRITE + 系统管理员 |
+| POST | `/api/v1/admin/agent-approvals/{id}/resume` | 审批通过后受控续跑 | ADMIN:APPROVAL:WRITE + 系统管理员 |
+| **插件与知识库** |
+| GET/PUT | `/api/v1/admin/plugins`、`/api/v1/admin/tenants/{tenantId}/plugins/{pluginId}` | 插件目录只读与租户授权开关 | ADMIN:PLUGIN:READ/WRITE + 系统管理员 |
+| GET/POST/PUT/DELETE | `/api/v1/admin/knowledge-documents`、`/{id}`、`/{id}/publish`、`/{id}/archive` | 租户知识库文档 CRUD、发布与归档 | ADMIN:KNOWLEDGE:READ/WRITE |
+| **数字员工** |
+| GET/POST/PUT/DELETE | `/api/v1/admin/digital-employees`、`/{id}`、`/{id}/run`、`/runs`、`/overview` | 数字员工管理、执行、日志与概览 | ADMIN:DIGITAL_EMPLOYEE:READ/WRITE/RUN |
+| **计费对账与账单** |
+| POST/GET | `/api/v1/admin/billing/vendor-bills/import`、`/vendor-bills` | 供应商账单 CSV 导入与匹配查询 | ADMIN:BILLING:WRITE/READ + 系统管理员 |
+| GET/PUT | `/api/v1/admin/billing/invocations/unknown`、`/invocations/{invocationId}/resolve` | UNKNOWN 物理调用工作台与裁决 | ADMIN:BILLING:READ/WRITE + 系统管理员 |
+| GET/PUT | `/api/v1/admin/billing/reconcile/logs`、`/reconcile/logs/{id}/resolve` | 计费对账日志查询与标记处理 | ADMIN:BILLING:READ/WRITE + 系统管理员 |
+| GET | `/api/v1/admin/billing/readiness/snapshot`、`/ledger/evidence` | 计费商用就绪快照与请求级账本证据 | ADMIN:BILLING:READ + 系统管理员 |
 | **发布与验收** |
 | GET | `/api/v1/admin/runtime/fingerprint?modelTenantId={tenantId}` | 当前 Git SHA、Flyway、数据快照、槽位、发布 ID 与指定租户授权模型路由指纹 | ADMIN:TENANT:READ + 系统管理员 |
 | GET/PUT | `/api/v1/admin/tenant-model-routes/{tenantId}` | 查询或完整替换租户模型授权路由 | ADMIN:MODEL:READ/WRITE + 系统管理员 |

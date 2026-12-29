@@ -350,7 +350,7 @@ pwsh -File scripts/demo/morning-check.ps1 -TenantId <租户>
 **手工恢复**（不想等）：
 
 ```powershell
-POST /api/v1/admin/config/model/1/probe     # 探测，成功会清除熔断
+POST /api/v1/admin/model/1/probe     # 探测（路径模板：/api/v1/admin/model/{modelId}/probe），成功会清除熔断
 ```
 
 
@@ -367,9 +367,9 @@ POST /api/v1/admin/config/model/1/probe     # 探测，成功会清除熔断
    **不会提示"你不能删除"**。真正的保障是 `SqlSecurityChecker`：任何非 SELECT 语句一律 `SECURITY_WRITE_BLOCKED`
    （`SqlGuardrailTest`、`SqlSecurityAllowlistTest` 守着）。对外解释时要说清是"只能查、不能改"，
    不要说成"它会识别并拒绝你的危险意图"——后者目前没有实现。
-5. **不覆盖生产约束。** 生产仍需要 Flyway 迁移任务、`lingsql_app` 最小权限账号、Redis 口令、JWT／加密密钥托管；本手册的 root 空口令只允许出现在本机演示实例上。
-6. **日报推送只验证过通用 Webhook 通道。** 钉钉／企微两种 markdown payload 由单元测试保证，但**未做过真实群机器人投递**。向客户演示推送前，务必先用真实群机器人跑一次 `push_delivery_status=1` 的成功投递。
-7. **数字员工的数据租户由员工自身的 `tenantId` 决定**（`run` 与 `runScheduled` 都会显式建立租户上下文）。因此不要依赖管理员请求头去切换数据源；验收日报请走定时调度路径，不要用 `/admin/digital-employees/{id}/run` 代替。
+6. **不覆盖生产约束。** 生产仍需要 Flyway 迁移任务、`lingsql_app` 最小权限账号、Redis 口令、JWT／加密密钥托管；本手册的 root 空口令只允许出现在本机演示实例上。
+7. **日报推送只验证过通用 Webhook 通道。** 钉钉／企微两种 markdown payload 由单元测试保证，但**未做过真实群机器人投递**。向客户演示推送前，务必先用真实群机器人跑一次 `push_delivery_status=1` 的成功投递。
+8. **数字员工的数据租户由员工自身的 `tenantId` 决定**（`run` 与 `runScheduled` 都会显式建立租户上下文）。因此不要依赖管理员请求头去切换数据源；验收日报请走定时调度路径，不要用 `/admin/digital-employees/{id}/run` 代替。
 
 ---
 
@@ -388,7 +388,7 @@ POST /api/v1/admin/config/model/1/probe     # 探测，成功会清除熔断
 | 登录突然返回 429「请求过于频繁」 | 登录限流默认 **20 次/分钟，触发后封 10 分钟**（响应头 `Retry-After: 600`）。本机的自检、演练、巡检、检查脚本自检会在几分钟内登录很多次，很容易踩线——2026-10-31 实测把 `demo_admin` 锁死 10 分钟，preflight 因此误报"菜单只有 1 项"。**演示用的启动脚本已把 `LINGSQL_RATE_LIMIT_LOGIN_MAX_REQUESTS` 放宽到 300**；真被锁了，删 Redis 键 `lingsql:ratelimit:login:block:<ip>` 可立即解封。生产不要照抄放宽值。**自检已能识别**：被限流时 preflight 会直接报"被登录限流（HTTP 429）"并跳过后续检查，不再把限流误报成"菜单只有 1 项" |
 | 首问就绪接口 `ready=false` | `GET /api/v1/admin/tenant-readiness/{tenantId}/first-question` 会返回 5 项检查；未通过的那项带 `failureReason`，照它做即可。2026-10-31 实测：停用 `t_lingsql_engine_tenant_model_route` 的 `status` → `MODEL_ROUTE_READY` 变红，`failureReason="不存在已启用且探测结果仍在有效期内的 HEALTHY 授权模型，请重新执行模型验证"`；恢复 `status=1` 后立即回到 `ready=true`（该接口实时读库，不用重启）。三问/40 题验收脚本都会先调这个接口，红了就不会白跑 |
 | 提问返回 403「今日调用次数已达上限」 | **这是每日调用额度，不是权限问题**。限额来自计费策略的等级表（默认约 100 次/天），计数口径是**当日 `sql_execute_log` 行数**——自检、演练、反复提问都会消耗它。演示环境已在开户脚本 `[8/8]` 写入策略版本 `DEMO_DAY1`（5000 次/天）；若被改回默认，会看到这个 403。也可临时插入同名策略行覆盖 `service_level_limit`（**策略实时生效，不需要重启**，2026-10-31 实测）。`preflight` 的实问失败时会直接打印服务端的 `message`，先看它再猜原因 |
-| 提问返回 200 但一行都没有 | **先看是不是模型熔断**（`is_active=0`）：熔断期间问什么都返回空，看起来像"查不到数据"。`preflight` 现在会直接报「模型熔断中（is_active=0，原因=…）」并跳过实问；恢复用 `POST /api/v1/admin/config/model/1/probe` 或等冷却 |
+| 提问返回 200 但一行都没有 | **先看是不是模型熔断**（`is_active=0`）：熔断期间问什么都返回空，看起来像"查不到数据"。`preflight` 现在会直接报「模型熔断中（is_active=0，原因=…）」并跳过实问；恢复用 `POST /api/v1/admin/model/1/probe` 或等冷却 |
 | `scripts/ops/*.sh` 验收脚本在本机跑不了 | 它们需要 **bash + jq + curl**。本机 `bash.exe` 是 WSL 存根且**未安装发行版**，`jq` 也没有（2026-10-30 实测）——这是环境限制，不是脚本坏了。要么装 WSL 发行版 + jq，要么到 Linux 服务器上跑。**本机能跑的只有** `scripts/demo/verify-all.ps1` 那一套，它**不能**替代 40 题正式验收 |
 | 销售包校验器报"缺少法务/财务/数据保护审核"或某个文档路径 | 这是**签约前的业务前置条件**，不是工具缺陷。`fill-sales-package.ps1` 只能填空，不能替你完成审核。按顺序会依次卡在：① 清单里不能残留占位值；② `approvals` 三项审核声明 + `approvalRecordId`（**校验器无法核实真伪，只在审核确实完成后才可置 true**）；③ 清单引用的文档文件必须真实存在（报价单、SOW、合同、数据安全附件等）；④ `signatures` 客户/服务方签署与签署时间；⑤ 付款/阶段金额必须自洽（诊断费 2,980、试点启动款与尾款各占剩余 50%、到账不超过应付）。建议用 `-LegalApproved -FinanceApproved -DataProtectionApproved` **逐项打开**，看它把拦截点推到哪一步，就知道还差什么 |
 | 执行了"停止演示栈"但 MySQL 还在跑 | `stop-demo-stack.ps1` **只按 PID 文件停止自己拉起的进程**（安全设计：不影响系统 MySQL）。若某个进程是更早的会话拉起的、PID 文件已丢失，它就会成为孤儿。2026-10-31 实测：停止后 3407 仍监听。启动脚本现在会提示「已在运行（非本栈托管），跳过启动 —— 注意 stop-demo-stack.ps1 不会停止它」；要彻底清干净，用 `mysqladmin --port=3407 --user=root shutdown` 正常关闭 |
@@ -396,6 +396,7 @@ POST /api/v1/admin/config/model/1/probe     # 探测，成功会清除熔断
 | 在**全新机器**上从零跑 | 手册第 3 节列的步骤本身是对的（Redis 要先跑 `install-redis-windows.ps1`，缺了会在 `[3/6]` 明确报错）。但 2026-10-31 实测：**从零初始化的环境只能跑通 6/9 项总验**——缺 3 类演示夹具（`iso_a` 租户、`scale_a/b/c` 夹具租户、以及"近 30 天"数据以外的时间窗）。**已补齐 2 类**：数据新鲜度（启动时自动刷新，见上一行）与 3 个"并行验证"日报员工（`sql/demo_fixtures_daily_report.sql`，开户脚本 `[9/9]` 应用）。仍缺 `iso_a` 与 `scale_a/b/c`，它们目前只在已交付的环境里手工存在 |
 | 想彻底重来 | `pwsh -File scripts/demo/stop-demo-stack.ps1`，删除 `.local-private/demo/mysql-data` 与 `demo-secrets.json`，再执行第 3 节 |
 | 端口被占用 | `Get-NetTCPConnection -LocalPort 3407` 查占用进程；确认不是系统的 3306/6379 |
+
 ---
 
 ## 10. 在全新环境补齐 `iso_a` 夹具（未自动化，手工步骤）
@@ -416,6 +417,7 @@ POST /api/v1/admin/config/model/1/probe     # 探测，成功会清除熔断
 
 > 验证方法：`preflight` 的「租户隔离（LOGICAL）」应为
 > `只看到 iso_a`；若出现 `iso_b`，说明改写器没有注入 `tenant_id` 条件。
+
 ### 10.1 `scale_a/b/c` 规模夹具（未自动化）
 
 文档一致性会校验三个租户的 `schema_table_count` 分别为 60 / 100 / 200。
