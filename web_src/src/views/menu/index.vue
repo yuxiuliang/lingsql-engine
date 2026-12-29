@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed, nextTick, reactive, ref, watch} from 'vue';
 import type {ElTree} from 'element-plus';
-import {ElMessage} from 'element-plus';
+import {ElMessage, ElMessageBox} from 'element-plus';
 import {fetchOrgGovernanceCatalog, type OrgGovernanceCatalogView, type OrgGovernanceOptionView} from '@/api/organization';
 import {useAuthStore} from '@/store/auth';
 import type {MenuView} from '@/api/auth';
@@ -650,7 +650,17 @@ const handleClearTenantRule = async () => {
     ElMessage.warning('请先选择租户');
     return;
   }
-  if (!window.confirm(`确认清除“${selectedTenantMenu.value.menuName || selectedTenantMenu.value.menuCode}”的租户覆盖吗？`)) {
+  try {
+    await ElMessageBox.confirm(
+      `确认清除“${selectedTenantMenu.value.menuName || selectedTenantMenu.value.menuCode}”的租户覆盖吗？清除后将恢复继承全局菜单规则。`,
+      '清除租户覆盖',
+      {
+        confirmButtonText: '确认清除',
+        cancelButtonText: '取消',
+        type: 'warning'
+      }
+    );
+  } catch {
     return;
   }
   tenantClearing.value = true;
@@ -771,10 +781,21 @@ const handleCreateGlobalRelease = async () => {
     ElMessage.warning('生成发布单前请先选择租户');
     return;
   }
-  const changeRemark = window.prompt('可选：请输入本次全局菜单变更说明', '') || '';
+  let changeRemark = '';
+  try {
+    const result = await ElMessageBox.prompt('可选：请输入本次全局菜单变更说明', '生成全局菜单发布单', {
+      confirmButtonText: '确认生成',
+      cancelButtonText: '取消',
+      inputPlaceholder: '可填写变更说明（选填）',
+      inputType: 'textarea'
+    }) as {value: string};
+    changeRemark = (result.value || '').trim();
+  } catch {
+    return;
+  }
   const payload: MenuReleaseCreateRequest = {
     tenantId: isSysAdmin.value ? activeTenantId.value || undefined : undefined,
-    changeRemark: changeRemark.trim() || undefined,
+    changeRemark: changeRemark || undefined,
     impactRequest: {
       tenantId: isSysAdmin.value ? activeTenantId.value || undefined : undefined,
       menuId: selectedGlobalMenu.value.id,
@@ -808,10 +829,21 @@ const handleCreateTenantRelease = async () => {
     ElMessage.warning('生成发布单前请先选择租户');
     return;
   }
-  const changeRemark = window.prompt('可选：请输入本次租户菜单覆盖说明', '') || '';
+  let changeRemark = '';
+  try {
+    const result = await ElMessageBox.prompt('可选：请输入本次租户菜单覆盖说明', '生成租户菜单发布单', {
+      confirmButtonText: '确认生成',
+      cancelButtonText: '取消',
+      inputPlaceholder: '可填写覆盖说明（选填）',
+      inputType: 'textarea'
+    }) as {value: string};
+    changeRemark = (result.value || '').trim();
+  } catch {
+    return;
+  }
   const payload: MenuReleaseCreateRequest = {
     tenantId: isSysAdmin.value ? activeTenantId.value || undefined : undefined,
-    changeRemark: changeRemark.trim() || undefined,
+    changeRemark: changeRemark || undefined,
     impactRequest: {
       tenantId: isSysAdmin.value ? activeTenantId.value || undefined : undefined,
       menuCode: selectedTenantMenu.value.menuCode,
@@ -843,13 +875,25 @@ const handleReviewRelease = async (record: MenuReleaseView, decision: 'APPROVED'
   if (!record?.id) {
     return;
   }
-  const reviewComment = window.prompt(
-    decision === 'APPROVED' ? '可选：请输入审核通过说明' : '可选：请输入驳回原因',
-    ''
-  ) || '';
+  let reviewComment = '';
+  try {
+    const result = await ElMessageBox.prompt(
+      decision === 'APPROVED' ? '可选：请输入审核通过说明' : '请输入驳回原因（可选）',
+      decision === 'APPROVED' ? '审核通过菜单发布单' : '驳回菜单发布单',
+      {
+        confirmButtonText: decision === 'APPROVED' ? '确认通过' : '确认驳回',
+        cancelButtonText: '取消',
+        inputPlaceholder: decision === 'APPROVED' ? '可填写审核通过说明' : '可填写驳回原因',
+        inputType: 'textarea'
+      }
+    ) as {value: string};
+    reviewComment = (result.value || '').trim();
+  } catch {
+    return;
+  }
   const payload: MenuReleaseReviewRequest = {
     decision,
-    reviewComment: reviewComment.trim() || undefined
+    reviewComment: reviewComment || undefined
   };
   releaseSubmitting.value = true;
   try {
@@ -867,7 +911,17 @@ const handleApplyRelease = async (record: MenuReleaseView) => {
   if (!record?.id) {
     return;
   }
-  if (!window.confirm(`确认应用发布单“${record.releaseTitle || record.menuName || record.menuCode}”吗？`)) {
+  try {
+    await ElMessageBox.confirm(
+      `确认应用发布单“${record.releaseTitle || record.menuName || record.menuCode}”吗？应用后菜单规则将立即生效。`,
+      '应用菜单发布单',
+      {
+        confirmButtonText: '确认应用',
+        cancelButtonText: '取消',
+        type: 'warning'
+      }
+    );
+  } catch {
     return;
   }
   releaseSubmitting.value = true;
@@ -890,9 +944,20 @@ const handleCreateRollbackRelease = async (record: MenuReleaseView) => {
   if (!record?.id) {
     return;
   }
-  const changeRemark = window.prompt('可选：请输入本次回滚说明', '') || '';
+  let changeRemark = '';
+  try {
+    const result = await ElMessageBox.prompt('可选：请输入本次回滚说明', '生成回滚发布单', {
+      confirmButtonText: '确认生成',
+      cancelButtonText: '取消',
+      inputPlaceholder: '可填写回滚说明（选填）',
+      inputType: 'textarea'
+    }) as {value: string};
+    changeRemark = (result.value || '').trim();
+  } catch {
+    return;
+  }
   const payload: MenuReleaseRollbackRequest = {
-    changeRemark: changeRemark.trim() || undefined
+    changeRemark: changeRemark || undefined
   };
   releaseSubmitting.value = true;
   try {

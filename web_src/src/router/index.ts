@@ -161,6 +161,12 @@ const routes: Array<RouteRecordRaw> = [
                 meta: {title: '插件治理', icon: 'Cpu'}
             },
             {
+                path: '/knowledge',
+                name: 'KnowledgeManage',
+                component: () => import('@/views/knowledge/index.vue'),
+                meta: {title: '知识库管理', icon: 'Collection', permission: 'MENU:ADMIN:KNOWLEDGE'}
+            },
+            {
                 path: '/memory',
                 name: 'Memory',
                 component: () => import('@/views/memory/index.vue'),

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import {computed, nextTick, reactive, ref, watch} from 'vue';
+import {computed, nextTick, reactive, ref, shallowRef, watch} from 'vue';
 import type {ElTree} from 'element-plus';
-import {ElMessage} from 'element-plus';
+import {ElMessage, ElMessageBox} from 'element-plus';
 import {useAuthStore} from '@/store/auth';
 import {
   fetchPermissions,
@@ -20,7 +20,8 @@ const tenantLoading = ref(false);
 const poolLoading = ref(false);
 const poolSaving = ref(false);
 const treeRef = ref<InstanceType<typeof ElTree> | null>(null);
-const treeFilterText = ref('');
+const treeFilterText = shallowRef('');
+const tenantKeyword = shallowRef('');
 const selectedPermIds = ref<number[]>([]);
 
 const poolForm = reactive({
@@ -60,8 +61,26 @@ const treeProps = {
  * @author 余炘洋
  * @date 2026-01-26
  */
-const isSysAdmin = computed(() => {
-  return (authStore.roles || []).some((role) => ['SYS_ADMIN', 'SUPER_ADMIN'].includes(role));
+const isSysAdmin = computed(() => authStore.isSysAdmin);
+
+const filteredTenants = computed(() => {
+  const keyword = tenantKeyword.value.trim().toLowerCase();
+  if (!keyword) {
+    return tenants.value;
+  }
+  return tenants.value.filter((tenant) => {
+    const name = (tenant.tenantName || '').toLowerCase();
+    const id = (tenant.tenantId || '').toLowerCase();
+    return name.includes(keyword) || id.includes(keyword);
+  });
+});
+
+const selectedTenantDisplay = computed(() => {
+  if (!poolForm.tenantId) {
+    return '未选择';
+  }
+  const matched = tenants.value.find((item) => item.tenantId === poolForm.tenantId);
+  return matched?.tenantName ? `${matched.tenantName}（${matched.tenantId}）` : poolForm.tenantId;
 });
 
 /**
@@ -94,6 +113,12 @@ const loadTenants = async () => {
   tenantLoading.value = true;
   try {
     tenants.value = await fetchTenants();
+    if (!poolForm.tenantId && authStore.activeTenantId) {
+      const matched = tenants.value.find((item) => item.tenantId === authStore.activeTenantId);
+      if (matched) {
+        handleTenantSelect(matched);
+      }
+    }
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '加载租户失败');
   } finally {
@@ -137,10 +162,23 @@ const handleSavePool = async () => {
   }
   const checkedKeys = treeRef.value?.getCheckedKeys() ?? [];
   const permIds = checkedKeys.map((key) => Number(key)).filter((value) => Number.isFinite(value));
+  const warningText = permIds.length === 0
+    ? `确认清空租户 ${selectedTenantDisplay.value} 的全部权限池？清空后该租户下所有账号将无法访问任何受控功能！`
+    : `确认将租户 ${selectedTenantDisplay.value} 的权限池更新为 ${permIds.length} 项权限？变更将立即影响该租户下所有角色可授权限范围。`;
+  try {
+    await ElMessageBox.confirm(warningText, '确认更新租户权限池', {
+      type: permIds.length === 0 ? 'error' : 'warning',
+      confirmButtonText: '确认保存',
+      cancelButtonText: '取消'
+    });
+  } catch {
+    return;
+  }
   const payload: TenantPermissionRequest = {permIds};
   poolSaving.value = true;
   try {
     await updateTenantPermissionPool(poolForm.tenantId, payload);
+    selectedPermIds.value = permIds;
     ElMessage.success('权限池已更新');
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '更新失败');
@@ -233,10 +271,12 @@ const handlePermissionSync = async () => {
  * @date 2026-01-26
  */
 const filterPermissionNode = (keyword: string, data: PermissionTreeNode) => {
-  if (!keyword) {
+  const normalized = keyword.trim().toLowerCase();
+  if (!normalized) {
     return true;
   }
-  return (data.permName || '').includes(keyword);
+  return (data.permName || '').toLowerCase().includes(normalized)
+    || (data.permCode || '').toLowerCase().includes(normalized);
 };
 
 /**
@@ -252,7 +292,7 @@ const resolvePermissionTag = (permType?: string) => {
     MENU: '菜单',
     PAGE: '页面',
     BUTTON: '按钮',
-    API: '页面',
+    API: '接口',
     DATA: '数据'
   };
   return permType ? (mapping[permType] || permType) : '';
@@ -386,22 +426,35 @@ loadTenants();
     <div class="page-title">权限管理</div>
     <div class="page-desc">查看权限清单并配置租户权限池。</div>
     <el-row class="board" :gutter="16">
-      <el-col :span="6">
+      <el-col :span="7">
         <el-card class="card" shadow="never">
           <div class="section-title">租户列表</div>
+          <el-input
+            v-if="isSysAdmin"
+            v-model="tenantKeyword"
+            placeholder="搜索租户名称 / ID"
+            clearable
+            class="tenant-search"
+          />
           <el-table
             class="tenant-table"
-            :data="tenants"
+            :data="filteredTenants"
             v-loading="tenantLoading"
             highlight-current-row
             :row-key="resolveTenantRowKey"
             :current-row-key="poolForm.tenantId"
+            empty-text="暂无匹配租户"
             @row-click="handleTenantSelect"
           >
-            <el-table-column prop="tenantId" label="租户ID" min-width="140"/>
-            <el-table-column prop="status" label="状态" width="90">
+            <el-table-column label="租户" min-width="150" show-overflow-tooltip>
               <template #default="scope">
-                <el-tag :type="scope.row.status === 0 ? 'info' : 'success'">
+                <div class="tenant-name">{{ scope.row.tenantName || scope.row.tenantId }}</div>
+                <div class="tenant-code">{{ scope.row.tenantId }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column prop="status" label="状态" width="76">
+              <template #default="scope">
+                <el-tag size="small" :type="scope.row.status === 0 ? 'info' : 'success'">
                   {{ scope.row.status === 0 ? '停用' : '启用' }}
                 </el-tag>
               </template>
@@ -410,13 +463,13 @@ loadTenants();
           <div v-if="!isSysAdmin" class="tenant-hint">仅系统管理员可查看租户列表。</div>
         </el-card>
       </el-col>
-      <el-col :span="18">
+      <el-col :span="17">
         <el-card class="card" shadow="never">
           <div class="section-title">权限配置</div>
           <div class="permission-toolbar">
             <el-input
               v-model="treeFilterText"
-              placeholder="搜索权限名称"
+              placeholder="搜索权限名称或编码（如 ADMIN:MEMORY）"
               clearable
               class="permission-search"
             />
@@ -428,7 +481,7 @@ loadTenants();
             </div>
           </div>
           <div class="permission-summary">
-            当前租户：<span class="tenant-id">{{ poolForm.tenantId || '未选择' }}</span>
+            当前租户：<span class="tenant-id">{{ selectedTenantDisplay }}</span>
           </div>
           <el-tree
             ref="treeRef"
@@ -493,6 +546,20 @@ loadTenants();
 
 .tenant-table {
   width: 100%;
+}
+
+.tenant-search {
+  margin-bottom: 10px;
+}
+
+.tenant-name {
+  font-weight: 500;
+  color: #0f172a;
+}
+
+.tenant-code {
+  font-size: 12px;
+  color: #64748b;
 }
 
 .tenant-hint {

@@ -315,6 +315,41 @@ export interface MenuImpactDiffItemView {
 }
 
 /**
+ * 菜单规则快照。
+ *
+ * @author 余炘洋
+ * @date 2026-04-13
+ */
+export interface MenuRuleSnapshotView {
+  visible?: number;
+  status?: number;
+  orgTypeCodes?: string[];
+  orgUnitCodes?: string[];
+  orgTags?: string[];
+  requiredRelationTypes?: string[];
+}
+
+/**
+ * 租户菜单覆盖快照。
+ *
+ * @author 余炘洋
+ * @date 2026-04-13
+ */
+export interface MenuTenantOverrideSnapshotView {
+  overrideActive?: boolean;
+  visible?: number | null;
+  status?: number | null;
+  orgTypeCodesSpecified?: boolean;
+  orgTypeCodes?: string[];
+  orgUnitCodesSpecified?: boolean;
+  orgUnitCodes?: string[];
+  orgTagsSpecified?: boolean;
+  orgTags?: string[];
+  requiredRelationTypesSpecified?: boolean;
+  requiredRelationTypes?: string[];
+}
+
+/**
  * 菜单影响分析请求。
  *
  * @author 余炘洋
@@ -326,6 +361,7 @@ export interface MenuImpactPreviewRequest {
   menuCode?: string;
   globalRule?: MenuRuleUpdateRequest;
   tenantRule?: TenantMenuRuleUpdateRequest;
+  clearTenantOverride?: boolean;
   previewContext?: MenuPreviewRequest;
 }
 
@@ -347,7 +383,11 @@ export interface MenuImpactPreviewView {
   baselineMatched?: boolean;
   targetMatched?: boolean;
   baselineRuleSummary?: string;
+  baselineRuleSnapshot?: MenuRuleSnapshotView;
+  baselineOverrideSnapshot?: MenuTenantOverrideSnapshotView;
   targetRuleSummary?: string;
+  targetRuleSnapshot?: MenuRuleSnapshotView;
+  targetOverrideSnapshot?: MenuTenantOverrideSnapshotView;
   changedDimensions?: string[];
   impactSummary?: string;
   addedMenus?: MenuImpactDiffItemView[];

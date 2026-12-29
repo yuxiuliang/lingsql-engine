@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {computed, reactive, ref, watch} from 'vue';
-import {ElMessage} from 'element-plus';
+import {ElMessage, ElMessageBox} from 'element-plus';
 import {useAuthStore} from '@/store/auth';
 import {
   fetchOrgGovernanceCatalog,
@@ -39,6 +39,8 @@ import {
 
 const authStore = useAuthStore();
 const loading = ref(false);
+const saving = ref(false);
+const resetSaving = ref(false);
 const dialogVisible = ref(false);
 const passwordVisible = ref(false);
 const editingId = ref<number | null>(null);
@@ -509,6 +511,7 @@ const handleSave = async () => {
   if (!validateDataScope()) {
     return;
   }
+  saving.value = true;
   try {
     if (editingId.value) {
       await updateUser(editingId.value, {
@@ -540,6 +543,8 @@ const handleSave = async () => {
     await loadUsers();
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '保存失败');
+  } finally {
+    saving.value = false;
   }
 };
 
@@ -570,12 +575,15 @@ const handleSubmitReset = async () => {
     ElMessage.warning('请输入新密码');
     return;
   }
+  resetSaving.value = true;
   try {
     await resetUserPassword(editingId.value, {newPassword: resetForm.newPassword});
     ElMessage.success('密码已重置');
     passwordVisible.value = false;
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '重置失败');
+  } finally {
+    resetSaving.value = false;
   }
 };
 
@@ -611,6 +619,7 @@ const resolveStatusType = (status?: number) => {
  * @date 2026-01-26
  */
 const handleSizeChange = (val: number) => {
+  page.value = 1;
   size.value = val;
   loadUsers();
 };
@@ -727,10 +736,21 @@ const handleCreateScopeRelease = async () => {
     ElMessage.warning('请先选择已有用户后再生成发布单');
     return;
   }
-  const changeRemark = window.prompt('可选：请输入本次用户数据权限变更说明', '') || '';
+  let changeRemark = '';
+  try {
+    const result = await ElMessageBox.prompt('可选：请输入本次用户数据权限变更说明', '生成发布单', {
+      confirmButtonText: '确认生成',
+      cancelButtonText: '取消',
+      inputPlaceholder: '可填写变更说明（选填）',
+      inputType: 'textarea'
+    }) as {value: string};
+    changeRemark = (result.value || '').trim();
+  } catch {
+    return;
+  }
   const payload: UserScopeReleaseCreateRequest = {
     tenantId: activeTenantId.value || undefined,
-    changeRemark: changeRemark.trim() || undefined,
+    changeRemark: changeRemark || undefined,
     previewRequest: {
       tenantId: activeTenantId.value || undefined,
       userId: editingId.value,
@@ -759,13 +779,25 @@ const handleReviewScopeRelease = async (record: UserScopeReleaseView, decision: 
   if (!record?.id) {
     return;
   }
-  const reviewComment = window.prompt(
-    decision === 'APPROVED' ? '可选：请输入审核通过说明' : '可选：请输入驳回原因',
-    ''
-  ) || '';
+  let reviewComment = '';
+  try {
+    const result = await ElMessageBox.prompt(
+      decision === 'APPROVED' ? '可选：请输入审核通过说明' : '请输入驳回原因（可选）',
+      decision === 'APPROVED' ? '审核通过发布单' : '驳回发布单',
+      {
+        confirmButtonText: decision === 'APPROVED' ? '确认通过' : '确认驳回',
+        cancelButtonText: '取消',
+        inputPlaceholder: decision === 'APPROVED' ? '可填写审核通过说明' : '可填写驳回原因',
+        inputType: 'textarea'
+      }
+    ) as {value: string};
+    reviewComment = (result.value || '').trim();
+  } catch {
+    return;
+  }
   const payload: UserScopeReleaseReviewRequest = {
     decision,
-    reviewComment: reviewComment.trim() || undefined
+    reviewComment: reviewComment || undefined
   };
   releaseSubmitting.value = true;
   try {
@@ -783,7 +815,17 @@ const handleApplyScopeRelease = async (record: UserScopeReleaseView) => {
   if (!record?.id) {
     return;
   }
-  if (!window.confirm(`确认应用发布单“${record.releaseTitle || record.username}”吗？`)) {
+  try {
+    await ElMessageBox.confirm(
+      `确认应用发布单“${record.releaseTitle || record.username}”吗？应用后用户数据权限将立即生效。`,
+      '应用发布单',
+      {
+        confirmButtonText: '确认应用',
+        cancelButtonText: '取消',
+        type: 'warning'
+      }
+    );
+  } catch {
     return;
   }
   releaseSubmitting.value = true;
@@ -802,9 +844,20 @@ const handleCreateRollbackScopeRelease = async (record: UserScopeReleaseView) =>
   if (!record?.id) {
     return;
   }
-  const changeRemark = window.prompt('可选：请输入本次用户数据权限回滚说明', '') || '';
+  let changeRemark = '';
+  try {
+    const result = await ElMessageBox.prompt('可选：请输入本次用户数据权限回滚说明', '生成回滚单', {
+      confirmButtonText: '确认生成',
+      cancelButtonText: '取消',
+      inputPlaceholder: '可填写回滚说明（选填）',
+      inputType: 'textarea'
+    }) as {value: string};
+    changeRemark = (result.value || '').trim();
+  } catch {
+    return;
+  }
   const payload: UserScopeReleaseRollbackRequest = {
-    changeRemark: changeRemark.trim() || undefined
+    changeRemark: changeRemark || undefined
   };
   releaseSubmitting.value = true;
   try {
@@ -1301,7 +1354,7 @@ watch(
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="handleSave">保存</el-button>
+        <el-button type="primary" :loading="saving" @click="handleSave">保存</el-button>
       </template>
     </el-dialog>
 
@@ -1313,7 +1366,7 @@ watch(
       </el-form>
       <template #footer>
         <el-button @click="passwordVisible = false">取消</el-button>
-        <el-button type="primary" @click="handleSubmitReset">确认</el-button>
+        <el-button type="primary" :loading="resetSaving" @click="handleSubmitReset">确认</el-button>
       </template>
     </el-dialog>
   </div>

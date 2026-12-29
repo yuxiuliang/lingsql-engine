@@ -431,6 +431,7 @@ onMounted(() => {
             <div class="toolbar">
               <div class="toolbar-tip">这里展示当前仍生效的永久记忆。</div>
               <div class="toolbar-actions">
+                <el-button :loading="memoryLoading" @click="loadMemories">刷新</el-button>
                 <el-button v-if="canWrite" type="primary" @click="openCreate">新增记忆</el-button>
               </div>
             </div>
@@ -440,26 +441,37 @@ onMounted(() => {
               v-loading="memoryLoading"
               empty-text="暂无生效记忆，可先新增或从会话中提炼候选"
             >
-              <el-table-column prop="factText" label="记忆内容" min-width="280" show-overflow-tooltip/>
-              <el-table-column prop="tierLabel" label="层级" width="120"/>
-              <el-table-column prop="sourceLabel" label="来源" width="140"/>
-              <el-table-column prop="statusLabel" label="状态" width="110"/>
-              <el-table-column label="置信度" width="100">
+              <el-table-column prop="factText" label="记忆内容" min-width="260" show-overflow-tooltip/>
+              <el-table-column prop="tierLabel" label="层级" width="115"/>
+              <el-table-column prop="sourceLabel" label="来源" width="130"/>
+              <el-table-column prop="statusLabel" label="状态" width="100"/>
+              <el-table-column label="版本链路" width="135">
+                <template #default="scope">
+                  <span>v{{ scope.row.version }}</span>
+                  <span v-if="scope.row.supersedesId" class="version-chain">（替代 #{{ scope.row.supersedesId }}）</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="置信度" width="90">
                 <template #default="scope">
                   {{ scope.row.confidence }}%
                 </template>
               </el-table-column>
-              <el-table-column label="更新时间" width="180">
+              <el-table-column label="拒绝原因" min-width="150" show-overflow-tooltip>
+                <template #default="scope">
+                  {{ scope.row.rejectReason || '-' }}
+                </template>
+              </el-table-column>
+              <el-table-column label="更新时间" width="170">
                 <template #default="scope">
                   {{ formatDate(scope.row.updatedAt) }}
                 </template>
               </el-table-column>
-              <el-table-column label="到期时间" width="180">
+              <el-table-column label="到期时间" width="170">
                 <template #default="scope">
                   {{ formatDate(scope.row.expiresAt) }}
                 </template>
               </el-table-column>
-              <el-table-column v-if="canWrite" label="操作" width="150" fixed="right">
+              <el-table-column v-if="canWrite" label="操作" width="140" fixed="right">
                 <template #default="scope">
                   <el-button link type="primary" @click="openCorrect(scope.row)">纠正</el-button>
                   <el-button link type="danger" @click="handleRevoke(scope.row)">撤销</el-button>
@@ -471,6 +483,9 @@ onMounted(() => {
           <el-tab-pane label="待确认候选" name="candidates">
             <div class="toolbar">
               <div class="toolbar-tip">候选必须确认后才写入长期记忆；敏感候选不允许采纳。</div>
+              <div class="toolbar-actions">
+                <el-button :loading="candidateLoading" @click="loadCandidates">刷新</el-button>
+              </div>
             </div>
             <el-table
               :data="candidates"
@@ -478,8 +493,8 @@ onMounted(() => {
               v-loading="candidateLoading"
               empty-text="暂无待确认候选"
             >
-              <el-table-column prop="factText" label="候选内容" min-width="260" show-overflow-tooltip/>
-              <el-table-column label="敏感级别" width="120">
+              <el-table-column prop="factText" label="候选内容" min-width="240" show-overflow-tooltip/>
+              <el-table-column label="敏感级别" width="110">
                 <template #default="scope">
                   <el-tooltip
                     v-if="isSensitive(scope.row)"
@@ -491,23 +506,34 @@ onMounted(() => {
                   <el-tag v-else type="success">{{ scope.row.sensitivityLabel || '普通' }}</el-tag>
                 </template>
               </el-table-column>
-              <el-table-column label="置信度" width="100">
+              <el-table-column label="置信度" width="90">
                 <template #default="scope">
                   {{ scope.row.confidence }}%
                 </template>
               </el-table-column>
-              <el-table-column prop="sourceRef" label="来源标识" min-width="160" show-overflow-tooltip/>
-              <el-table-column label="创建时间" width="180">
+              <el-table-column label="版本链路" width="135">
+                <template #default="scope">
+                  <span>v{{ scope.row.version }}</span>
+                  <span v-if="scope.row.supersedesId" class="version-chain">（替代 #{{ scope.row.supersedesId }}）</span>
+                </template>
+              </el-table-column>
+              <el-table-column prop="sourceRef" label="来源标识" min-width="150" show-overflow-tooltip/>
+              <el-table-column label="拒绝原因" min-width="150" show-overflow-tooltip>
+                <template #default="scope">
+                  {{ scope.row.rejectReason || '-' }}
+                </template>
+              </el-table-column>
+              <el-table-column label="创建时间" width="170">
                 <template #default="scope">
                   {{ formatDate(scope.row.createdAt) }}
                 </template>
               </el-table-column>
-              <el-table-column label="到期时间" width="180">
+              <el-table-column label="到期时间" width="170">
                 <template #default="scope">
                   {{ formatDate(scope.row.expiresAt) }}
                 </template>
               </el-table-column>
-              <el-table-column v-if="canWrite" label="操作" width="150" fixed="right">
+              <el-table-column v-if="canWrite" label="操作" width="140" fixed="right">
                 <template #default="scope">
                   <el-tooltip
                     :disabled="!isSensitive(scope.row)"
@@ -662,5 +688,10 @@ onMounted(() => {
   color: #94a3b8;
   font-size: 12px;
   margin-left: 12px;
+}
+
+.version-chain {
+  color: #64748b;
+  font-size: 12px;
 }
 </style>

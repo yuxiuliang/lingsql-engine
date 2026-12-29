@@ -109,6 +109,7 @@ export interface AgentMemoryAdminWriteRequest extends AgentMemoryWriteRequest {
  * @date 2026-10-19
  */
 export interface AgentMemoryExtractRequest {
+  conversationId?: string;
   sourceRef?: string;
   maxCandidates?: number;
 }

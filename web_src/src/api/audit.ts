@@ -23,6 +23,7 @@ export interface AuditLogView {
   id: number;
   tenantId?: string;
   userId?: number;
+  realUserId?: number;
   username?: string;
   action?: string;
   resource?: string;
@@ -31,6 +32,7 @@ export interface AuditLogView {
   success?: number;
   errorMessage?: string;
   requestIp?: string;
+  userAgent?: string;
   createTime?: string;
 }
 
@@ -42,6 +44,7 @@ export interface AuditLogView {
  */
 export interface SqlExecuteLogView {
   id: number;
+  requestId?: string;
   tenantId: string;
   userId?: number;
   question?: string;
@@ -54,9 +57,13 @@ export interface SqlExecuteLogView {
   modelVersion?: string;
   tokenCount?: number;
   costAmount?: number;
+  billingVersion?: string;
   executeCostMs?: number;
   resultRows?: number;
   requestSource?: string;
+  rating?: number;
+  comment?: string;
+  slow?: boolean;
   createTime?: string;
 }
 
@@ -165,6 +172,7 @@ export const fetchAuditLogs = async (params: {
  */
 export const fetchSqlLogs = async (params: {
   tenantId?: string;
+  requestId?: string;
   userId?: number;
   question?: string;
   requestSource?: string;
@@ -179,6 +187,9 @@ export const fetchSqlLogs = async (params: {
   });
   if (params.tenantId) {
     query.set('tenantId', params.tenantId);
+  }
+  if (params.requestId) {
+    query.set('requestId', params.requestId);
   }
   if (params.userId !== undefined && params.userId !== null) {
     query.set('userId', String(params.userId));
@@ -196,46 +207,6 @@ export const fetchSqlLogs = async (params: {
     query.set('endTime', params.endTime);
   }
   return request<PageResult<SqlExecuteLogView>>(`/api/v1/admin/audit/sql-logs?${query.toString()}`);
-};
-
-/**
- * 导出 SQL 执行日志。
- *
- * @param params 查询参数
- * @return 日志列表
- * @author 余炘洋
- * @date 2026-01-26
- */
-export const exportSqlLogs = async (params: {
-  tenantId?: string;
-  userId?: number;
-  question?: string;
-  requestSource?: string;
-  startTime?: string;
-  endTime?: string;
-}): Promise<SqlExecuteLogView[]> => {
-  const query = new URLSearchParams();
-  if (params.tenantId) {
-    query.set('tenantId', params.tenantId);
-  }
-  if (params.userId !== undefined && params.userId !== null) {
-    query.set('userId', String(params.userId));
-  }
-  if (params.question) {
-    query.set('question', params.question);
-  }
-  if (params.requestSource) {
-    query.set('requestSource', params.requestSource);
-  }
-  if (params.startTime) {
-    query.set('startTime', params.startTime);
-  }
-  if (params.endTime) {
-    query.set('endTime', params.endTime);
-  }
-  const queryString = query.toString();
-  const path = queryString ? `/api/v1/admin/audit/sql-logs/export?${queryString}` : '/api/v1/admin/audit/sql-logs/export';
-  return request<SqlExecuteLogView[]>(path);
 };
 
 /**

@@ -18,6 +18,9 @@ export interface AgentApprovalView {
   comment?: string | null;
   createdAt?: string;
   decidedAt?: string | null;
+  questionSummary?: string | null;
+  resumed?: boolean;
+  resumedAt?: string | null;
 }
 
 /**

@@ -1,8 +1,13 @@
 <script setup lang="ts">
-import {computed, onMounted, reactive, ref, watch} from 'vue';
+import {computed, onMounted, reactive, ref, shallowRef, watch} from 'vue';
 import {ElMessage, ElMessageBox} from 'element-plus';
 import {useAuthStore} from '@/store/auth';
-import {fetchTenants, TenantView} from '@/api/tenant';
+import {
+  fetchTenantNotificationChannelHealth,
+  fetchTenants,
+  TenantNotificationChannelHealthView,
+  TenantView
+} from '@/api/tenant';
 import {
   createDigitalEmployee,
   deleteDigitalEmployee,
@@ -21,25 +26,26 @@ import ResultInsightPanel from '@/views/chat/ResultInsightPanel.vue';
 
 const authStore = useAuthStore();
 const tenantOptions = ref<TenantView[]>([]);
+const channelHealth = ref<TenantNotificationChannelHealthView | null>(null);
 const employeeList = ref<DigitalEmployeeView[]>([]);
 const overview = ref<DigitalEmployeeOverviewView | null>(null);
 const runLogList = ref<DigitalEmployeeRunLogView[]>([]);
-const runLogTotal = ref(0);
-const runLogPage = ref(1);
-const runLogSize = ref(10);
+const runLogTotal = shallowRef(0);
+const runLogPage = shallowRef(1);
+const runLogSize = shallowRef(10);
 
-const tenantLoading = ref(false);
-const employeeLoading = ref(false);
-const overviewLoading = ref(false);
-const runLogLoading = ref(false);
-const saveLoading = ref(false);
-const runLoading = ref(false);
+const tenantLoading = shallowRef(false);
+const employeeLoading = shallowRef(false);
+const overviewLoading = shallowRef(false);
+const runLogLoading = shallowRef(false);
+const saveLoading = shallowRef(false);
+const runLoading = shallowRef(false);
 
-const dialogVisible = ref(false);
-const runDialogVisible = ref(false);
-const resultDialogVisible = ref(false);
-const deliveryDialogVisible = ref(false);
-const editingEmployeeId = ref<number | null>(null);
+const dialogVisible = shallowRef(false);
+const runDialogVisible = shallowRef(false);
+const resultDialogVisible = shallowRef(false);
+const detailDrawerVisible = shallowRef(false);
+const editingEmployeeId = shallowRef<number | null>(null);
 const runningEmployee = ref<DigitalEmployeeView | null>(null);
 const runResult = ref<DigitalEmployeeRunResult | null>(null);
 const selectedRunLog = ref<DigitalEmployeeRunLogView | null>(null);
@@ -97,13 +103,48 @@ const pushChannelOptions = [
   {label: '企业微信机器人', value: 'wecom'}
 ];
 
+const isSysAdmin = computed(() => authStore.isSysAdmin);
+
+const configuredChannelSet = computed(() => {
+  return new Set((channelHealth.value?.configuredChannels || []).map((item) => item.toLowerCase()));
+});
+
+const unconfiguredChannelSet = computed(() => {
+  return new Set((channelHealth.value?.unconfiguredChannels || []).map((item) => item.toLowerCase()));
+});
+
+const resolveChannelAvailabilityText = (channel: string): string => {
+  if (!channelHealth.value) {
+    return '';
+  }
+  const normalized = channel.toLowerCase();
+  if (configuredChannelSet.value.has(normalized)) {
+    return '系统已配置';
+  }
+  if (unconfiguredChannelSet.value.has(normalized)) {
+    return '系统未配置';
+  }
+  return '';
+};
+
+const selectedUnavailableChannels = computed(() => {
+  if (!channelHealth.value || employeeForm.pushEnabled !== 1) {
+    return [];
+  }
+  return (employeeForm.pushChannels || [])
+    .filter((channel) => unconfiguredChannelSet.value.has(channel.toLowerCase()))
+    .map((channel) => pushChannelOptions.find((item) => item.value === channel)?.label || channel);
+});
+
 /**
  * 当前选中的租户ID。
  *
  * @author 余炘洋
  * @date 2026-04-11
  */
-const activeTenantId = computed(() => authStore.activeTenantId || '');
+const activeTenantId = computed(() => {
+  return isSysAdmin.value ? (authStore.activeTenantId || '') : (authStore.tenantId || '');
+});
 
 /**
  * 概览统计卡片。
@@ -121,12 +162,16 @@ const summaryCards = computed(() => {
 });
 
 /**
- * 载入租户列表。
+ * 载入租户列表（仅系统管理员调用）。
  *
  * @author 余炘洋
  * @date 2026-04-11
  */
 const loadTenants = async () => {
+  if (!isSysAdmin.value) {
+    tenantOptions.value = [];
+    return;
+  }
   tenantLoading.value = true;
   try {
     tenantOptions.value = await fetchTenants();
@@ -134,6 +179,21 @@ const loadTenants = async () => {
     ElMessage.error(error instanceof Error ? error.message : '加载租户列表失败');
   } finally {
     tenantLoading.value = false;
+  }
+};
+
+/**
+ * 载入系统通知通道健康状态，供编辑推送通道时展示可用性提示。
+ */
+const loadChannelHealth = async () => {
+  if (!isSysAdmin.value) {
+    channelHealth.value = null;
+    return;
+  }
+  try {
+    channelHealth.value = await fetchTenantNotificationChannelHealth();
+  } catch {
+    channelHealth.value = null;
   }
 };
 
@@ -278,7 +338,7 @@ const handleEdit = (row: DigitalEmployeeView) => {
   employeeForm.alertRuleType = row.alertRuleType || 'FAILURE';
   employeeForm.alertThreshold = row.alertThreshold ?? null;
   employeeForm.pushEnabled = row.pushEnabled ?? 0;
-  employeeForm.pushChannels = row.pushChannels || [];
+  employeeForm.pushChannels = [...(row.pushChannels || [])];
   employeeForm.pushMaxRows = row.pushMaxRows ?? 3;
   employeeForm.pushTitleTemplate = row.pushTitleTemplate || '';
   employeeForm.pushMessageTemplate = row.pushMessageTemplate || '';
@@ -498,32 +558,33 @@ const resolveDeliveryType = (status?: number | null) => {
 };
 
 /**
- * 判断是否存在投递诊断信息。
+ * 打开运行日志执行详情与投递诊断抽屉。
  *
  * @param row 运行日志
- * @return 是否存在
  * @author 余炘洋
  * @date 2026-04-15
  */
-const hasDeliveryDiagnostics = (row: DigitalEmployeeRunLogView) => {
-  return Boolean(
-    row.alertDeliveryDetail?.trim()
-    || row.pushDeliveryDetail?.trim()
-    || row.alertDeliveryStatus != null
-    || row.pushDeliveryStatus != null
-  );
+const handleOpenDetailDrawer = (row: DigitalEmployeeRunLogView) => {
+  selectedRunLog.value = row;
+  detailDrawerVisible.value = true;
 };
 
 /**
- * 打开投递诊断弹窗。
+ * 复制文本至剪贴板。
  *
- * @param row 运行日志
- * @author 余炘洋
- * @date 2026-04-15
+ * @param text  文本内容
+ * @param label 提示标签
  */
-const handleOpenDeliveryDialog = (row: DigitalEmployeeRunLogView) => {
-  selectedRunLog.value = row;
-  deliveryDialogVisible.value = true;
+const copyDetailText = async (text: string | undefined, label: string) => {
+  if (!text || !text.trim()) {
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    ElMessage.success(`${label}已复制`);
+  } catch {
+    ElMessage.warning('当前环境不支持自动复制，请手动选择复制');
+  }
 };
 
 /**
@@ -671,24 +732,28 @@ const resolveLastError = (row: DigitalEmployeeView) => {
   return row.lastErrorMessage?.trim() || '最近一次执行无错误信息';
 };
 
-watch(
-  () => employeeForm.alertRuleType,
-  (value) => {
-    if (value !== 'RESULT_ROWS_GT' && value !== 'RESULT_ROWS_LT') {
-      employeeForm.alertThreshold = null;
-    }
+/**
+ * 切换告警规则时仅对非阈值类型清空阈值，避免编辑回填时误清。
+ *
+ * @param value 告警规则类型
+ */
+const handleAlertRuleTypeChange = (value: string) => {
+  if (value !== 'RESULT_ROWS_GT' && value !== 'RESULT_ROWS_LT') {
+    employeeForm.alertThreshold = null;
   }
-);
+};
 
-watch(
-  () => employeeForm.pushEnabled,
-  (value) => {
-    if (value !== 1) {
-      employeeForm.pushChannels = [];
-      employeeForm.pushMaxRows = 3;
-    }
+/**
+ * 切换结果推送开关时仅在用户主动停用时重置推送字段，避免编辑回填冲突。
+ *
+ * @param value 推送开关值
+ */
+const handlePushEnabledChange = (value: string | number | boolean | undefined) => {
+  if (Number(value) !== 1) {
+    employeeForm.pushChannels = [];
+    employeeForm.pushMaxRows = 3;
   }
-);
+};
 
 /**
  * 是否为消息框取消动作。
@@ -700,6 +765,33 @@ watch(
  */
 const isMessageBoxCancel = (error: unknown) => {
   return error === 'cancel' || error === 'close';
+};
+
+/**
+ * 切换租户筛选：清空员工筛选并重置日志页码后刷新全页。
+ */
+const handleTenantFilterChange = async () => {
+  logFilterForm.employeeId = undefined;
+  runLogPage.value = 1;
+  await refreshPage();
+};
+
+/**
+ * 员工关键词或状态筛选变更时立即刷新列表。
+ */
+const handleEmployeeFilterChange = async () => {
+  await loadEmployees();
+};
+
+/**
+ * 切换运行日志每页条数并回到第一页。
+ *
+ * @param size 每页条数
+ */
+const handleRunLogSizeChange = async (size: number) => {
+  runLogPage.value = 1;
+  runLogSize.value = size;
+  await loadRunLogs();
 };
 
 /**
@@ -728,14 +820,19 @@ const handleRefreshRunLogs = async () => {
 watch(
   () => authStore.activeTenantId,
   (value) => {
+    if (!isSysAdmin.value) {
+      return;
+    }
     filterForm.tenantId = value || '';
-    refreshPage();
+    logFilterForm.employeeId = undefined;
+    runLogPage.value = 1;
+    void refreshPage();
   }
 );
 
 onMounted(async () => {
   filterForm.tenantId = activeTenantId.value;
-  await loadTenants();
+  await Promise.all([loadTenants(), loadChannelHealth()]);
   await refreshPage();
 });
 </script>
@@ -750,17 +847,44 @@ onMounted(async () => {
     <el-card class="card" shadow="never">
       <div class="toolbar">
         <div class="toolbar-left">
-          <el-select v-model="filterForm.tenantId" placeholder="选择租户" clearable filterable :loading="tenantLoading" style="width: 220px">
+          <el-select
+            v-if="isSysAdmin"
+            v-model="filterForm.tenantId"
+            placeholder="选择租户"
+            clearable
+            filterable
+            :loading="tenantLoading"
+            style="width: 220px"
+            @change="handleTenantFilterChange"
+          >
             <el-option label="全部租户" value=""/>
             <el-option v-for="item in tenantOptions" :key="item.tenantId" :label="`${item.tenantName || item.tenantId} (${item.tenantId})`" :value="item.tenantId"/>
           </el-select>
-          <el-input v-model="filterForm.keyword" placeholder="搜索员工名称 / 编码 / 场景" style="width: 260px"/>
-          <el-select v-model="filterForm.status" placeholder="状态" clearable style="width: 120px">
+          <el-input
+            v-model="filterForm.keyword"
+            placeholder="搜索员工名称 / 编码 / 场景"
+            clearable
+            style="width: 260px"
+            @keyup.enter="handleEmployeeFilterChange"
+            @clear="handleEmployeeFilterChange"
+          />
+          <el-select
+            v-model="filterForm.status"
+            placeholder="状态"
+            clearable
+            style="width: 120px"
+            @change="handleEmployeeFilterChange"
+          >
             <el-option label="全部状态" value=""/>
             <el-option label="启用" value="1"/>
             <el-option label="停用" value="0"/>
           </el-select>
-          <el-select v-model="filterForm.windowHours" placeholder="统计窗口" style="width: 140px">
+          <el-select
+            v-model="filterForm.windowHours"
+            placeholder="统计窗口"
+            style="width: 140px"
+            @change="loadOverview"
+          >
             <el-option label="近 1 小时" :value="1"/>
             <el-option label="近 6 小时" :value="6"/>
             <el-option label="近 12 小时" :value="12"/>
@@ -768,6 +892,7 @@ onMounted(async () => {
             <el-option label="近 72 小时" :value="72"/>
             <el-option label="近 168 小时" :value="168"/>
           </el-select>
+          <el-button type="primary" plain @click="handleEmployeeFilterChange">查询</el-button>
         </div>
         <div class="toolbar-actions">
           <el-button @click="refreshPage">刷新</el-button>
@@ -867,7 +992,14 @@ onMounted(async () => {
       <div class="section-title">运行日志</div>
       <div class="toolbar">
         <div class="toolbar-left">
-          <el-select v-model="logFilterForm.employeeId" placeholder="筛选员工" clearable filterable style="width: 220px">
+          <el-select
+            v-model="logFilterForm.employeeId"
+            placeholder="筛选员工"
+            clearable
+            filterable
+            style="width: 220px"
+            @change="handleRefreshRunLogs"
+          >
             <el-option
               v-for="item in employeeList"
               :key="item.id"
@@ -875,11 +1007,23 @@ onMounted(async () => {
               :value="item.id"
             />
           </el-select>
-          <el-select v-model="logFilterForm.triggerSource" placeholder="触发来源" clearable style="width: 140px">
+          <el-select
+            v-model="logFilterForm.triggerSource"
+            placeholder="触发来源"
+            clearable
+            style="width: 140px"
+            @change="handleRefreshRunLogs"
+          >
             <el-option label="手动执行" value="MANUAL"/>
             <el-option label="定时执行" value="SCHEDULED"/>
           </el-select>
-          <el-select v-model="logFilterForm.success" placeholder="执行结果" clearable style="width: 140px">
+          <el-select
+            v-model="logFilterForm.success"
+            placeholder="执行结果"
+            clearable
+            style="width: 140px"
+            @change="handleRefreshRunLogs"
+          >
             <el-option label="执行成功" value="1"/>
             <el-option label="执行失败" value="0"/>
           </el-select>
@@ -939,15 +1083,14 @@ onMounted(async () => {
           <el-table-column label="错误信息" min-width="220" show-overflow-tooltip>
             <template #default="scope">{{ scope.row.errorMessage || '-' }}</template>
           </el-table-column>
-          <el-table-column label="投递诊断" width="120" fixed="right">
+          <el-table-column label="操作" width="120" fixed="right">
             <template #default="scope">
               <el-button
                 link
                 type="primary"
-                :disabled="!hasDeliveryDiagnostics(scope.row)"
-                @click="handleOpenDeliveryDialog(scope.row)"
+                @click="handleOpenDetailDrawer(scope.row)"
               >
-                查看诊断
+                执行详情
               </el-button>
             </template>
           </el-table-column>
@@ -955,11 +1098,13 @@ onMounted(async () => {
       </div>
       <el-pagination
         class="run-log-pagination"
-        small
+        background
         :total="runLogTotal"
         :page-size="runLogSize"
+        :page-sizes="[10, 20, 50]"
         :current-page="runLogPage"
-        layout="prev, pager, next"
+        layout="total, sizes, prev, pager, next"
+        @size-change="handleRunLogSizeChange"
         @current-change="handleRunLogPageChange"
       />
     </el-card>
@@ -1017,6 +1162,7 @@ onMounted(async () => {
             :disabled="employeeForm.alertEnabled !== 1"
             placeholder="请选择告警规则"
             style="width: 100%"
+            @change="handleAlertRuleTypeChange"
           >
             <el-option v-for="item in alertRuleOptions" :key="item.value" :label="item.label" :value="item.value"/>
           </el-select>
@@ -1028,7 +1174,7 @@ onMounted(async () => {
           <el-input-number v-model="employeeForm.alertThreshold" :min="0" :step="1" style="width: 100%"/>
         </el-form-item>
         <el-form-item label="结果推送">
-          <el-radio-group v-model="employeeForm.pushEnabled">
+          <el-radio-group v-model="employeeForm.pushEnabled" @change="handlePushEnabledChange">
             <el-radio :value="1">启用</el-radio>
             <el-radio :value="0">停用</el-radio>
           </el-radio-group>
@@ -1043,8 +1189,44 @@ onMounted(async () => {
             placeholder="留空表示走全部已配置通道"
             style="width: 100%"
           >
-            <el-option v-for="item in pushChannelOptions" :key="item.value" :label="item.label" :value="item.value"/>
+            <el-option
+              v-for="item in pushChannelOptions"
+              :key="item.value"
+              :label="resolveChannelAvailabilityText(item.value) ? `${item.label}（${resolveChannelAvailabilityText(item.value)}）` : item.label"
+              :value="item.value"
+            />
           </el-select>
+        </el-form-item>
+        <el-form-item v-if="channelHealth && employeeForm.pushEnabled === 1" class="full-width">
+          <div class="channel-health-box">
+            <div class="channel-health-row">
+              <span class="channel-health-label">系统通道状态：</span>
+              <el-tag size="small" :type="channelHealth.alertEnabled ? 'success' : 'danger'">
+                {{ channelHealth.alertEnabled ? '通知总开关已开启' : '通知总开关已关闭' }}
+              </el-tag>
+              <el-tag
+                v-for="ch in channelHealth.configuredChannels || []"
+                :key="`cfg-${ch}`"
+                size="small"
+                type="success"
+                effect="plain"
+              >
+                已配置: {{ pushChannelOptions.find((item) => item.value === ch)?.label || ch }}
+              </el-tag>
+              <el-tag
+                v-for="ch in channelHealth.unconfiguredChannels || []"
+                :key="`uncfg-${ch}`"
+                size="small"
+                type="info"
+                effect="plain"
+              >
+                未配置: {{ pushChannelOptions.find((item) => item.value === ch)?.label || ch }}
+              </el-tag>
+            </div>
+            <div v-if="selectedUnavailableChannels.length" class="channel-health-warn">
+              当前已选通道中「{{ selectedUnavailableChannels.join('、') }}」尚未在系统环境配置，推送时将投递失败。
+            </div>
+          </div>
         </el-form-item>
         <el-form-item label="预览行数">
           <el-input-number
@@ -1076,8 +1258,7 @@ onMounted(async () => {
           <div class="form-tip">
             Cron 示例：<code>0 0 9 * * ?</code> 表示每天 09:00 执行；模板占位符支持
             <code>{employeeName}</code>、<code>{scenario}</code>、<code>{resultRows}</code>、<code>{question}</code>、
-            <code>{answer}</code>、<code>{executeTime}</code>、<code>{tenantId}</code>、<code>{sql}</code>、
-            <code>{pushChannels}</code>。推送通道留空时，默认使用当前系统已配置的全部通道。
+            <code>{answer}</code>、<code>{executeTime}</code>（为防止内部信息外泄，推送消息不包含原始 SQL 或内部标识）。推送通道留空时，默认使用当前系统已配置的全部通道。
           </div>
         </el-form-item>
         <el-form-item label="提示模板" class="full-width">
@@ -1145,51 +1326,99 @@ onMounted(async () => {
       </template>
     </el-dialog>
 
-    <el-dialog v-model="deliveryDialogVisible" title="投递诊断" width="720px" destroy-on-close>
+    <el-drawer v-model="detailDrawerVisible" title="运行执行详情与投递诊断" size="720px" destroy-on-close>
       <template v-if="selectedRunLog">
-        <div class="delivery-summary">
-          <div class="delivery-summary-item">
-            <span class="delivery-summary-label">员工</span>
-            <span class="delivery-summary-value">{{ selectedRunLog.employeeName || '-' }}</span>
-          </div>
-          <div class="delivery-summary-item">
-            <span class="delivery-summary-label">执行时间</span>
-            <span class="delivery-summary-value">{{ formatDateTime(selectedRunLog.createTime) }}</span>
-          </div>
-          <div class="delivery-summary-item">
-            <span class="delivery-summary-label">触发来源</span>
-            <span class="delivery-summary-value">{{ selectedRunLog.triggerSource === 'SCHEDULED' ? '定时' : '手动' }}</span>
-          </div>
+        <el-descriptions :column="2" border size="small" class="drawer-descriptions">
+          <el-descriptions-item label="请求 ID" :span="2">
+            <div class="drawer-inline-copy">
+              <span>{{ selectedRunLog.requestId || '-' }}</span>
+              <el-button
+                v-if="selectedRunLog.requestId"
+                link
+                type="primary"
+                @click="copyDetailText(selectedRunLog.requestId, '请求ID')"
+              >
+                复制
+              </el-button>
+            </div>
+          </el-descriptions-item>
+          <el-descriptions-item label="员工">{{ selectedRunLog.employeeName || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="租户">{{ selectedRunLog.tenantId || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="触发来源">
+            <el-tag size="small" :type="selectedRunLog.triggerSource === 'SCHEDULED' ? 'warning' : 'info'">
+              {{ selectedRunLog.triggerSource === 'SCHEDULED' ? '定时执行' : '手动执行' }}
+            </el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="执行结果">
+            <el-tag size="small" :type="selectedRunLog.success === 1 ? 'success' : 'danger'">
+              {{ selectedRunLog.success === 1 ? '成功' : '失败' }}
+            </el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="执行时间">{{ formatDateTime(selectedRunLog.createTime) }}</el-descriptions-item>
+          <el-descriptions-item label="耗时 / 行数">
+            {{ selectedRunLog.durationMs ?? 0 }} ms / {{ selectedRunLog.resultRows ?? 0 }} 行
+          </el-descriptions-item>
+        </el-descriptions>
+
+        <div class="result-block">
+          <div class="result-label">执行问题</div>
+          <div class="drawer-text-box">{{ selectedRunLog.question || '（无）' }}</div>
         </div>
-        <div class="delivery-grid">
-          <div class="delivery-card">
-            <div class="delivery-card-header">
-              <div class="delivery-card-title">告警投递</div>
-              <el-tag :type="resolveDeliveryType(selectedRunLog.alertDeliveryStatus)">
-                {{ resolveDeliveryText(selectedRunLog.alertDeliveryStatus) }}
-              </el-tag>
-            </div>
-            <div class="delivery-card-content">
-              {{ resolveDeliveryDetailText(selectedRunLog.alertDeliveryDetail, selectedRunLog.alertDeliveryStatus) }}
-            </div>
+
+        <div class="result-block">
+          <div class="result-label">业务答复</div>
+          <div class="drawer-text-box">{{ selectedRunLog.answer || '（无）' }}</div>
+        </div>
+
+        <div class="result-block">
+          <div class="drawer-section-header">
+            <span class="result-label">执行 SQL</span>
+            <el-button
+              link
+              type="primary"
+              :disabled="!selectedRunLog.executedSql"
+              @click="copyDetailText(selectedRunLog.executedSql, '执行 SQL')"
+            >
+              复制 SQL
+            </el-button>
           </div>
-          <div class="delivery-card">
-            <div class="delivery-card-header">
-              <div class="delivery-card-title">结果推送</div>
-              <el-tag :type="resolveDeliveryType(selectedRunLog.pushDeliveryStatus)">
-                {{ resolveDeliveryText(selectedRunLog.pushDeliveryStatus) }}
-              </el-tag>
+          <pre class="result-code">{{ selectedRunLog.executedSql || '（未生成或未执行）' }}</pre>
+        </div>
+
+        <div v-if="selectedRunLog.errorMessage" class="result-block">
+          <div class="result-label">错误信息</div>
+          <div class="result-error">{{ selectedRunLog.errorMessage }}</div>
+        </div>
+
+        <div class="result-block">
+          <div class="result-label">通道投递诊断</div>
+          <div class="delivery-grid">
+            <div class="delivery-card">
+              <div class="delivery-card-header">
+                <div class="delivery-card-title">告警投递</div>
+                <el-tag :type="resolveDeliveryType(selectedRunLog.alertDeliveryStatus)">
+                  {{ resolveDeliveryText(selectedRunLog.alertDeliveryStatus) }}
+                </el-tag>
+              </div>
+              <div class="delivery-card-content">
+                {{ resolveDeliveryDetailText(selectedRunLog.alertDeliveryDetail, selectedRunLog.alertDeliveryStatus) }}
+              </div>
             </div>
-            <div class="delivery-card-content">
-              {{ resolveDeliveryDetailText(selectedRunLog.pushDeliveryDetail, selectedRunLog.pushDeliveryStatus) }}
+            <div class="delivery-card">
+              <div class="delivery-card-header">
+                <div class="delivery-card-title">结果推送</div>
+                <el-tag :type="resolveDeliveryType(selectedRunLog.pushDeliveryStatus)">
+                  {{ resolveDeliveryText(selectedRunLog.pushDeliveryStatus) }}
+                </el-tag>
+              </div>
+              <div class="delivery-card-content">
+                {{ resolveDeliveryDetailText(selectedRunLog.pushDeliveryDetail, selectedRunLog.pushDeliveryStatus) }}
+              </div>
             </div>
           </div>
         </div>
       </template>
-      <template #footer>
-        <el-button type="primary" @click="deliveryDialogVisible = false">关闭</el-button>
-      </template>
-    </el-dialog>
+    </el-drawer>
   </div>
 </template>
 
@@ -1477,6 +1706,57 @@ onMounted(async () => {
   border: 1px solid #fecaca;
   border-radius: 10px;
   padding: 12px;
+}
+
+.channel-health-box {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+.channel-health-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.channel-health-label {
+  font-size: 12px;
+  color: #475569;
+  font-weight: 500;
+}
+
+.channel-health-warn {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #b91c1c;
+}
+
+.drawer-descriptions {
+  margin-bottom: 16px;
+}
+
+.drawer-inline-copy,
+.drawer-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.drawer-text-box {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: #1e293b;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 @media (max-width: 900px) {

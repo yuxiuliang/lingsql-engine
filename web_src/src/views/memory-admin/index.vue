@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import {computed, onMounted, ref} from 'vue';
+import {computed, onMounted, ref, shallowRef, watch} from 'vue';
 import {ElMessage, ElMessageBox} from 'element-plus';
 import {fetchTenants, TenantView} from '@/api/tenant';
+import {fetchUsers, UserView} from '@/api/rbac';
 import {
   AgentMemoryAdminWriteRequest,
   AgentMemoryTier,
@@ -21,27 +22,31 @@ import {useAuthStore} from '@/store/auth';
 
 const authStore = useAuthStore();
 
+const isSysAdmin = computed(() => authStore.isSysAdmin);
 const canRead = computed(() => authStore.hasPermission('ADMIN:MEMORY:READ'));
 const canWrite = computed(() => authStore.hasPermission('ADMIN:MEMORY:WRITE'));
 
 const tenants = ref<TenantView[]>([]);
-const tenantLoading = ref(false);
-const activeTenantId = ref('');
-const filterUserId = ref<number | undefined>(undefined);
-const filterTier = ref('');
-const filterStatus = ref('');
+const tenantLoading = shallowRef(false);
+const activeTenantId = shallowRef('');
+const userOptions = ref<UserView[]>([]);
+const userOptionsLoading = shallowRef(false);
+const userLookupUnavailable = shallowRef(false);
+const filterUserId = shallowRef<number | undefined>(undefined);
+const filterTier = shallowRef('');
+const filterStatus = shallowRef('');
 
-const activeTab = ref('list');
+const activeTab = shallowRef('list');
 const memories = ref<AgentMemoryView[]>([]);
 const candidates = ref<AgentMemoryView[]>([]);
-const memoryLoading = ref(false);
-const candidateLoading = ref(false);
-const exporting = ref(false);
-const approvingId = ref<number | null>(null);
-const rejectingId = ref<number | null>(null);
+const memoryLoading = shallowRef(false);
+const candidateLoading = shallowRef(false);
+const exporting = shallowRef(false);
+const approvingId = shallowRef<number | null>(null);
+const rejectingId = shallowRef<number | null>(null);
 
-const writeVisible = ref(false);
-const writeSubmitting = ref(false);
+const writeVisible = shallowRef(false);
+const writeSubmitting = shallowRef(false);
 const writeForm = ref<{
   tier: AgentMemoryTier | '';
   userId?: number;
@@ -49,9 +54,9 @@ const writeForm = ref<{
   retentionDays?: number;
 }>({tier: '', factText: ''});
 
-const correctVisible = ref(false);
-const correctSubmitting = ref(false);
-const correctTenantId = ref('');
+const correctVisible = shallowRef(false);
+const correctSubmitting = shallowRef(false);
+const correctTenantId = shallowRef('');
 const correctTarget = ref<AgentMemoryView | null>(null);
 const correctForm = ref<{factText: string; retentionDays?: number}>({factText: ''});
 
@@ -70,6 +75,30 @@ const statusOptions: Array<{value: string; label: string}> = [
   {value: 'EXPIRED', label: '已过期失效'}
 ];
 
+const userLabelMap = computed(() => {
+  const map = new Map<number, string>();
+  userOptions.value.forEach((user) => {
+    const label = user.nickname?.trim()
+      ? `${user.nickname}（${user.username} / #${user.id}）`
+      : `${user.username}（#${user.id}）`;
+    map.set(user.id, label);
+  });
+  return map;
+});
+
+/**
+ * 格式化用户展示。
+ *
+ * @param userId 用户ID
+ * @return 可读标签
+ */
+const formatUserDisplay = (userId: number | null | undefined): string => {
+  if (userId == null) {
+    return '-';
+  }
+  return userLabelMap.value.get(userId) || `#${userId}`;
+};
+
 /**
  * 判断候选是否为敏感内容。
  *
@@ -80,6 +109,16 @@ const statusOptions: Array<{value: string; label: string}> = [
  */
 const isSensitive = (row: AgentMemoryView): boolean => {
   return row.sensitivity === 'SENSITIVE';
+};
+
+/**
+ * 判断记忆是否处于可纠正/可撤销的生效状态。
+ *
+ * @param row 记忆视图
+ * @return 是否生效
+ */
+const isActiveMemory = (row: AgentMemoryView): boolean => {
+  return row.status === 'ACTIVE';
 };
 
 /**
@@ -164,13 +203,14 @@ const requireTenant = (): boolean => {
 };
 
 /**
- * 加载租户列表。
+ * 加载租户列表（仅系统管理员调用）。
  *
  * @author 余炘洋
  * @date 2026-10-19
  */
 const loadTenants = async () => {
-  if (!canRead.value) {
+  if (!canRead.value || !isSysAdmin.value) {
+    tenants.value = [];
     return;
   }
   tenantLoading.value = true;
@@ -181,6 +221,34 @@ const loadTenants = async () => {
     ElMessage.error(error instanceof Error ? error.message : '加载租户列表失败');
   } finally {
     tenantLoading.value = false;
+  }
+};
+
+/**
+ * 加载当前租户用户列表供筛选与写入选择；无用户读取权限时静默回退数字输入。
+ *
+ * @param keyword 可选搜索关键词
+ */
+const loadTenantUsers = async (keyword = '') => {
+  if (!activeTenantId.value) {
+    userOptions.value = [];
+    return;
+  }
+  userOptionsLoading.value = true;
+  try {
+    const result = await fetchUsers({
+      tenantId: activeTenantId.value,
+      keyword: keyword.trim() || undefined,
+      page: 1,
+      size: 100
+    });
+    userOptions.value = result.list || [];
+    userLookupUnavailable.value = false;
+  } catch {
+    userOptions.value = [];
+    userLookupUnavailable.value = true;
+  } finally {
+    userOptionsLoading.value = false;
   }
 };
 
@@ -241,23 +309,47 @@ const loadCandidates = async () => {
  */
 const refreshActive = () => {
   if (activeTab.value === 'candidates') {
-    loadCandidates();
+    void loadCandidates();
     return;
   }
-  loadMemories();
+  void loadMemories();
 };
 
 /**
- * 切换租户时清空旧数据并重新加载。
+ * 筛选条件变更时立即刷新当前数据。
+ */
+const handleFilterChange = () => {
+  if (!activeTenantId.value) {
+    return;
+  }
+  void loadMemories();
+  void loadCandidates();
+};
+
+/**
+ * 重置除租户外的筛选条件。
+ */
+const handleResetFilters = () => {
+  filterUserId.value = undefined;
+  filterTier.value = '';
+  filterStatus.value = '';
+  handleFilterChange();
+};
+
+/**
+ * 切换租户时清空旧数据与用户筛选并重新加载。
  *
  * @author 余炘洋
  * @date 2026-10-19
  */
 const handleTenantChange = () => {
+  filterUserId.value = undefined;
   memories.value = [];
   candidates.value = [];
-  loadMemories();
-  loadCandidates();
+  userOptions.value = [];
+  void loadTenantUsers();
+  void loadMemories();
+  void loadCandidates();
 };
 
 /**
@@ -269,10 +361,10 @@ const handleTenantChange = () => {
  */
 const handleTabChange = (name: string | number) => {
   if (name === 'candidates') {
-    loadCandidates();
+    void loadCandidates();
     return;
   }
-  loadMemories();
+  void loadMemories();
 };
 
 /**
@@ -319,7 +411,7 @@ const submitWrite = async () => {
     return;
   }
   if (form.tier === 'PERMANENT' && !form.userId) {
-    ElMessage.warning('用户永久记忆必须填写用户 ID');
+    ElMessage.warning('用户永久记忆必须选择归属用户');
     return;
   }
   const text = form.factText.trim();
@@ -371,6 +463,10 @@ const submitWrite = async () => {
  * @date 2026-10-19
  */
 const openCorrect = (row: AgentMemoryView) => {
+  if (!isActiveMemory(row)) {
+    ElMessage.warning('仅生效状态的记忆允许纠正');
+    return;
+  }
   correctTarget.value = row;
   correctTenantId.value = activeTenantId.value;
   correctForm.value = {factText: row.factText};
@@ -412,7 +508,7 @@ const submitCorrect = async () => {
  * @date 2026-10-19
  */
 const handleRevoke = async (row: AgentMemoryView) => {
-  if (!requireTenant()) {
+  if (!requireTenant() || !isActiveMemory(row)) {
     return;
   }
   try {
@@ -425,7 +521,7 @@ const handleRevoke = async (row: AgentMemoryView) => {
         type: 'warning'
       }
     );
-  } catch (error) {
+  } catch {
     return;
   }
   try {
@@ -448,9 +544,10 @@ const handlePurge = async (row: AgentMemoryView) => {
   if (!requireTenant()) {
     return;
   }
+  const snippet = row.factText.length > 60 ? `${row.factText.slice(0, 60)}…` : row.factText;
   try {
     await ElMessageBox.confirm(
-      `将彻底删除记忆 #${row.id} 的记录本身，仅保留审计摘要，操作不可恢复，是否继续？`,
+      `将彻底删除记忆 #${row.id}（「${snippet}」）的记录本身，仅保留审计摘要，操作不可恢复，是否继续？`,
       '彻底清除记忆',
       {
         confirmButtonText: '彻底清除',
@@ -458,7 +555,7 @@ const handlePurge = async (row: AgentMemoryView) => {
         type: 'error'
       }
     );
-  } catch (error) {
+  } catch {
     return;
   }
   try {
@@ -517,7 +614,7 @@ const handleRejectCandidate = async (row: AgentMemoryView) => {
       inputType: 'textarea'
     }) as {value: string};
     reason = (value || '').trim();
-  } catch (error) {
+  } catch {
     return;
   }
   rejectingId.value = row.id;
@@ -564,17 +661,34 @@ const handleExport = async () => {
   }
 };
 
+watch(
+  () => authStore.activeTenantId,
+  (tenantId) => {
+    if (!canRead.value || !isSysAdmin.value) {
+      return;
+    }
+    const nextTenant = tenantId || '';
+    if (activeTenantId.value !== nextTenant) {
+      activeTenantId.value = nextTenant;
+      handleTenantChange();
+    }
+  }
+);
+
 onMounted(async () => {
   if (!canRead.value) {
     return;
   }
-  await loadTenants();
-  if (!activeTenantId.value) {
-    activeTenantId.value = authStore.activeTenantId || authStore.tenantId || '';
+  if (isSysAdmin.value) {
+    await loadTenants();
+    activeTenantId.value = authStore.activeTenantId || '';
+  } else {
+    activeTenantId.value = authStore.tenantId || '';
   }
   if (activeTenantId.value) {
-    loadMemories();
-    loadCandidates();
+    await loadTenantUsers();
+    void loadMemories();
+    void loadCandidates();
   }
 });
 </script>
@@ -598,11 +712,12 @@ onMounted(async () => {
         <div class="toolbar">
           <div class="filter-row">
             <el-select
+              v-if="isSysAdmin"
               v-model="activeTenantId"
               filterable
               clearable
               placeholder="选择租户"
-              style="width: 280px"
+              style="width: 260px"
               :loading="tenantLoading"
               @change="handleTenantChange"
             >
@@ -613,19 +728,46 @@ onMounted(async () => {
                 :value="tenant.tenantId"
               />
             </el-select>
+            <el-tag v-else type="info">当前租户：{{ authStore.tenantName || authStore.tenantId }}</el-tag>
+
+            <el-select
+              v-if="!userLookupUnavailable"
+              v-model="filterUserId"
+              filterable
+              remote
+              reserve-keyword
+              clearable
+              :remote-method="loadTenantUsers"
+              :loading="userOptionsLoading"
+              :disabled="!activeTenantId"
+              placeholder="筛选用户（账号/昵称）"
+              style="width: 220px"
+              @change="handleFilterChange"
+            >
+              <el-option
+                v-for="user in userOptions"
+                :key="user.id"
+                :label="user.nickname ? `${user.nickname}（${user.username} / #${user.id}）` : `${user.username}（#${user.id}）`"
+                :value="user.id"
+              />
+            </el-select>
             <el-input-number
+              v-else
               v-model="filterUserId"
               :min="1"
               :step="1"
               :controls="false"
               placeholder="用户 ID"
               style="width: 140px"
+              @change="handleFilterChange"
             />
+
             <el-select
               v-model="filterTier"
               clearable
               placeholder="记忆层级"
-              style="width: 160px"
+              style="width: 155px"
+              @change="handleFilterChange"
             >
               <el-option
                 v-for="option in tierOptions"
@@ -638,7 +780,8 @@ onMounted(async () => {
               v-model="filterStatus"
               clearable
               placeholder="记忆状态"
-              style="width: 160px"
+              style="width: 155px"
+              @change="handleFilterChange"
             >
               <el-option
                 v-for="option in statusOptions"
@@ -647,6 +790,8 @@ onMounted(async () => {
                 :value="option.value"
               />
             </el-select>
+            <el-button type="primary" :disabled="!activeTenantId" @click="handleFilterChange">查询</el-button>
+            <el-button :disabled="!activeTenantId" @click="handleResetFilters">重置</el-button>
             <el-button :disabled="!activeTenantId" @click="refreshActive">刷新</el-button>
             <el-button :disabled="!activeTenantId" :loading="exporting" @click="handleExport">
               导出
@@ -658,7 +803,7 @@ onMounted(async () => {
             </el-button>
           </div>
         </div>
-        <div class="toolbar-tip">用户 ID、层级与状态仅作为过滤条件；导出会包含当前租户内记忆与候选。</div>
+        <div class="toolbar-tip">用户、层级与状态切换即刻生效；仅生效（ACTIVE）记忆可纠正或撤销，导出会包含当前租户内记忆与候选。</div>
       </el-card>
 
       <el-card class="card" shadow="never">
@@ -670,16 +815,16 @@ onMounted(async () => {
               v-loading="memoryLoading"
               empty-text="当前租户暂无符合条件的记忆"
             >
-              <el-table-column prop="factText" label="记忆内容" min-width="260" show-overflow-tooltip/>
-              <el-table-column label="用户 ID" width="100">
+              <el-table-column prop="factText" label="记忆内容" min-width="250" show-overflow-tooltip/>
+              <el-table-column label="用户" min-width="150" show-overflow-tooltip>
                 <template #default="scope">
-                  {{ scope.row.userId ?? '-' }}
+                  {{ formatUserDisplay(scope.row.userId) }}
                 </template>
               </el-table-column>
-              <el-table-column prop="tierLabel" label="层级" width="120"/>
-              <el-table-column prop="sourceLabel" label="来源" width="130"/>
-              <el-table-column prop="statusLabel" label="状态" width="120"/>
-              <el-table-column label="敏感级别" width="110">
+              <el-table-column prop="tierLabel" label="层级" width="115"/>
+              <el-table-column prop="sourceLabel" label="来源" width="125"/>
+              <el-table-column prop="statusLabel" label="状态" width="115"/>
+              <el-table-column label="敏感级别" width="100">
                 <template #default="scope">
                   <el-tag v-if="isSensitive(scope.row)" type="danger">
                     {{ scope.row.sensitivityLabel || '敏感' }}
@@ -687,26 +832,38 @@ onMounted(async () => {
                   <el-tag v-else type="success">{{ scope.row.sensitivityLabel || '普通' }}</el-tag>
                 </template>
               </el-table-column>
-              <el-table-column label="置信度" width="90">
+              <el-table-column label="置信度" width="85">
                 <template #default="scope">
                   {{ scope.row.confidence }}%
                 </template>
               </el-table-column>
-              <el-table-column prop="version" label="版本" width="80"/>
-              <el-table-column label="复核人" width="120">
+              <el-table-column label="版本链路" width="135">
+                <template #default="scope">
+                  <span>v{{ scope.row.version }}</span>
+                  <span v-if="scope.row.supersedesId" class="version-chain">（替代 #{{ scope.row.supersedesId }}）</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="拒绝原因" min-width="150" show-overflow-tooltip>
+                <template #default="scope">
+                  {{ scope.row.rejectReason || '-' }}
+                </template>
+              </el-table-column>
+              <el-table-column label="复核人" width="110" show-overflow-tooltip>
                 <template #default="scope">
                   {{ scope.row.reviewedBy || '-' }}
                 </template>
               </el-table-column>
-              <el-table-column label="到期时间" width="180">
+              <el-table-column label="到期时间" width="170">
                 <template #default="scope">
                   {{ formatDate(scope.row.expiresAt) }}
                 </template>
               </el-table-column>
               <el-table-column v-if="canWrite" label="操作" width="210" fixed="right">
                 <template #default="scope">
-                  <el-button link type="primary" @click="openCorrect(scope.row)">纠正</el-button>
-                  <el-button link type="danger" @click="handleRevoke(scope.row)">撤销</el-button>
+                  <template v-if="isActiveMemory(scope.row)">
+                    <el-button link type="primary" @click="openCorrect(scope.row)">纠正</el-button>
+                    <el-button link type="danger" @click="handleRevoke(scope.row)">撤销</el-button>
+                  </template>
                   <el-button link type="danger" @click="handlePurge(scope.row)">彻底清除</el-button>
                 </template>
               </el-table-column>
@@ -722,12 +879,12 @@ onMounted(async () => {
               empty-text="当前租户暂无待确认候选"
             >
               <el-table-column prop="factText" label="候选内容" min-width="240" show-overflow-tooltip/>
-              <el-table-column label="用户 ID" width="100">
+              <el-table-column label="用户" min-width="150" show-overflow-tooltip>
                 <template #default="scope">
-                  {{ scope.row.userId ?? '-' }}
+                  {{ formatUserDisplay(scope.row.userId) }}
                 </template>
               </el-table-column>
-              <el-table-column label="敏感级别" width="110">
+              <el-table-column label="敏感级别" width="105">
                 <template #default="scope">
                   <el-tooltip
                     v-if="isSensitive(scope.row)"
@@ -739,18 +896,29 @@ onMounted(async () => {
                   <el-tag v-else type="success">{{ scope.row.sensitivityLabel || '普通' }}</el-tag>
                 </template>
               </el-table-column>
-              <el-table-column label="置信度" width="90">
+              <el-table-column label="置信度" width="85">
                 <template #default="scope">
                   {{ scope.row.confidence }}%
                 </template>
               </el-table-column>
+              <el-table-column label="版本链路" width="135">
+                <template #default="scope">
+                  <span>v{{ scope.row.version }}</span>
+                  <span v-if="scope.row.supersedesId" class="version-chain">（替代 #{{ scope.row.supersedesId }}）</span>
+                </template>
+              </el-table-column>
               <el-table-column prop="sourceRef" label="来源标识" min-width="150" show-overflow-tooltip/>
-              <el-table-column label="创建时间" width="180">
+              <el-table-column label="拒绝原因" min-width="150" show-overflow-tooltip>
+                <template #default="scope">
+                  {{ scope.row.rejectReason || '-' }}
+                </template>
+              </el-table-column>
+              <el-table-column label="创建时间" width="170">
                 <template #default="scope">
                   {{ formatDate(scope.row.createdAt) }}
                 </template>
               </el-table-column>
-              <el-table-column label="到期时间" width="180">
+              <el-table-column label="到期时间" width="170">
                 <template #default="scope">
                   {{ formatDate(scope.row.expiresAt) }}
                 </template>
@@ -807,17 +975,38 @@ onMounted(async () => {
             />
           </el-select>
         </el-form-item>
-        <el-form-item label="用户 ID" :required="writeForm.tier === 'PERMANENT'">
+        <el-form-item label="归属用户" :required="writeForm.tier === 'PERMANENT'">
+          <el-select
+            v-if="!userLookupUnavailable"
+            v-model="writeForm.userId"
+            filterable
+            remote
+            reserve-keyword
+            clearable
+            :remote-method="loadTenantUsers"
+            :loading="userOptionsLoading"
+            :disabled="writeForm.tier === 'PROCEDURAL'"
+            placeholder="请选择归属用户（永久记忆必填）"
+            style="width: 100%"
+          >
+            <el-option
+              v-for="user in userOptions"
+              :key="user.id"
+              :label="user.nickname ? `${user.nickname}（${user.username} / #${user.id}）` : `${user.username}（#${user.id}）`"
+              :value="user.id"
+            />
+          </el-select>
           <el-input-number
+            v-else
             v-model="writeForm.userId"
             :min="1"
             :step="1"
             :controls="false"
             :disabled="writeForm.tier === 'PROCEDURAL'"
-            placeholder="永久记忆必填"
+            placeholder="永久记忆必填用户 ID"
             style="width: 200px"
           />
-          <div class="form-tip">租户程序记忆必须为空；用户永久记忆必须填写。</div>
+          <div class="form-tip">租户程序记忆必须为空；用户永久记忆必须指定归属用户。</div>
         </el-form-item>
         <el-form-item label="记忆内容" required>
           <el-input
@@ -934,6 +1123,11 @@ onMounted(async () => {
 .form-tip {
   color: #94a3b8;
   font-size: 12px;
-  margin-left: 12px;
+  margin-top: 4px;
+}
+
+.version-chain {
+  color: #64748b;
+  font-size: 12px;
 }
 </style>
