@@ -5,7 +5,21 @@ import {useTenantModelRoutes} from '@/composables/model-route/useTenantModelRout
 import {useAuthStore} from '@/store/auth';
 import TenantModelRouteTable from './TenantModelRouteTable.vue';
 import TenantModelRouteToolbar from './TenantModelRouteToolbar.vue';
-import TenantFirstQuestionReadinessSummary from './TenantFirstQuestionReadinessSummary.vue';
+import TenantFirstQuestionReadinessSummary, {
+  type ReadinessFixTarget
+} from './TenantFirstQuestionReadinessSummary.vue';
+
+interface Props {
+  refreshVersion?: number;
+}
+
+const props = withDefaults(defineProps<Props>(), {
+  refreshVersion: 0
+});
+
+const emit = defineEmits<{
+  switchTab: [tab: 'config' | 'health' | 'routes'];
+}>();
 
 const authStore = useAuthStore();
 const preferredTenantId = computed(() => authStore.activeTenantId);
@@ -14,6 +28,7 @@ const {
   tenantOptions,
   rows,
   selectedTenantId,
+  selectedTenantDisabled,
   loading,
   saving,
   selectedCount,
@@ -61,6 +76,10 @@ const handleSave = async () => {
       ElMessage.warning('请先选择业务租户');
       return;
     }
+    if (selectedTenantDisabled.value) {
+      ElMessage.warning('当前租户处于停用状态，请先在租户管理恢复启用后再保存模型授权');
+      return;
+    }
     await ElMessageBox.confirm(
       `确认完整替换租户“${tenant.tenantName}”（${tenant.tenantId}）的模型授权为 ${selectedCount.value} 个模型？`,
       '确认租户模型授权',
@@ -79,6 +98,15 @@ const handleSave = async () => {
   }
 };
 
+const handleReadinessNavigate = (target: ReadinessFixTarget) => {
+  if (target.path === '/model') {
+    const tab = target.query?.tab;
+    if (tab === 'config' || tab === 'health' || tab === 'routes') {
+      emit('switchTab', tab);
+    }
+  }
+};
+
 const resolveErrorMessage = (error: unknown, fallback: string) => {
   return error instanceof Error ? error.message : fallback;
 };
@@ -91,6 +119,15 @@ watch(syncError, (error) => {
   }
 });
 
+watch(
+  () => props.refreshVersion,
+  (version, previous) => {
+    if (version !== previous && version > 0) {
+      void handleRefresh();
+    }
+  }
+);
+
 onMounted(handleInitialize);
 </script>
 
@@ -102,9 +139,19 @@ onMounted(handleInitialize);
       :selected-count="selectedCount"
       :loading="loading"
       :saving="saving"
+      :tenant-disabled="selectedTenantDisabled"
       @select-tenant="handleSelectTenant"
       @refresh="handleRefresh"
       @save="handleSave"
+    />
+
+    <el-alert
+      v-if="selectedTenantDisabled"
+      title="当前租户处于停用状态，可查看首问就绪阻断项与历史授权，但需先在“租户管理”恢复启用后才能修改授权"
+      type="warning"
+      :closable="false"
+      show-icon
+      class="tenant-model-route-panel__alert"
     />
 
     <el-alert
@@ -116,12 +163,16 @@ onMounted(handleInitialize);
       class="tenant-model-route-panel__alert"
     />
 
-    <TenantFirstQuestionReadinessSummary :readiness="readiness" :loading="loading"/>
+    <TenantFirstQuestionReadinessSummary
+      :readiness="readiness"
+      :loading="loading"
+      @navigate="handleReadinessNavigate"
+    />
 
     <TenantModelRouteTable
       :rows="rows"
       :loading="loading"
-      :tenant-selected="tenantSelected"
+      :tenant-selected="tenantSelected && !selectedTenantDisabled"
       @toggle="setAuthorized"
       @update-priority="updatePriority"
       @update-weight="updateWeight"

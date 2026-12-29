@@ -21,6 +21,9 @@ export interface TenantDbConfig {
   sensitiveColumns?: string;
   schemaSyncStatus?: number;
   lastSyncTime?: string;
+  schemaTableCount?: number | null;
+  schemaWhitelistTableCount?: number | null;
+  schemaWhitelistDigest?: string | null;
   status?: number;
 }
 
@@ -45,6 +48,10 @@ export interface AiModelConfig {
   cooldownSeconds?: number;
   fuseTime?: string;
   fuseReason?: string;
+  lastProbeStatus?: 'HEALTHY' | 'FAILED' | string;
+  lastProbeTime?: string;
+  lastProbeCostMs?: number;
+  lastProbeErrorCode?: string;
 }
 
 /**

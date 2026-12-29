@@ -147,7 +147,7 @@ export const fetchBillingOverrides = async (): Promise<TenantBillingOverride[]> 
  * @date 2026-01-27
  */
 export const fetchBillingOverride = async (tenantId: string): Promise<TenantBillingOverride> => {
-  return request<TenantBillingOverride>(`/api/v1/admin/billing/overrides/${tenantId}`);
+  return request<TenantBillingOverride>(`/api/v1/admin/billing/overrides/${encodeURIComponent(tenantId)}`);
 };
 
 /**
@@ -163,7 +163,7 @@ export const upsertBillingOverride = async (
   tenantId: string,
   payload: TenantBillingOverrideRequest
 ): Promise<TenantBillingOverride> => {
-  return request<TenantBillingOverride>(`/api/v1/admin/billing/overrides/${tenantId}`, {
+  return request<TenantBillingOverride>(`/api/v1/admin/billing/overrides/${encodeURIComponent(tenantId)}`, {
     method: 'PUT',
     body: JSON.stringify(payload)
   });
@@ -396,4 +396,119 @@ export const resolveUnknownInvocation = async (
       body: JSON.stringify(payload)
     }
   );
+};
+
+/**
+ * 计费对账差异日志视图。
+ */
+export interface BillingReconcileLogView {
+  id: number;
+  tenantId?: string;
+  requestId?: string;
+  reserveTotal?: number;
+  closeTotal?: number;
+  diffAmount?: number;
+  status?: number;
+  resolveNote?: string;
+  resolveUserId?: number;
+  resolveTime?: string;
+  latestTime?: string;
+  createTime?: string;
+  updateTime?: string;
+}
+
+/**
+ * 计费商用验收检查项。
+ */
+export interface BillingReadinessCheckItem {
+  name: string;
+  passed: boolean;
+  message?: string;
+}
+
+/**
+ * 计费商用验收快照视图。
+ */
+export interface BillingCommercialReadinessView {
+  generatedAt?: string;
+  windowHours: number;
+  ledgerTotal: number;
+  ledgerFailed: number;
+  stalePendingCount: number;
+  unknownInvocationCount: number;
+  staleReservedInvocationCount: number;
+  staleDispatchedInvocationCount: number;
+  ledgerFailedRate: number;
+  openReconcileCount: number;
+  activePlanCount: number;
+  invalidPlanCount: number;
+  ready: boolean;
+  checks: BillingReadinessCheckItem[];
+}
+
+/**
+ * 分页查询计费对账差异日志。
+ *
+ * @param params 查询参数
+ * @return 对账日志分页
+ */
+export const fetchBillingReconcileLogs = async (params: {
+  tenantId?: string;
+  requestId?: string;
+  status?: number;
+  startTime?: string;
+  endTime?: string;
+  page: number;
+  size: number;
+}): Promise<PageResult<BillingReconcileLogView>> => {
+  const query = new URLSearchParams({
+    page: String(params.page),
+    size: String(params.size)
+  });
+  if (params.tenantId) {
+    query.set('tenantId', params.tenantId);
+  }
+  if (params.requestId) {
+    query.set('requestId', params.requestId);
+  }
+  if (params.status !== undefined && params.status !== null) {
+    query.set('status', String(params.status));
+  }
+  if (params.startTime) {
+    query.set('startTime', params.startTime);
+  }
+  if (params.endTime) {
+    query.set('endTime', params.endTime);
+  }
+  return request<PageResult<BillingReconcileLogView>>(`/api/v1/admin/billing/reconcile/logs?${query.toString()}`);
+};
+
+/**
+ * 标记计费对账差异日志已处理。
+ *
+ * @param id   日志 ID
+ * @param note 处理说明
+ * @return 更新后的对账日志
+ */
+export const resolveBillingReconcileLog = async (
+  id: number,
+  note?: string
+): Promise<BillingReconcileLogView> => {
+  return request<BillingReconcileLogView>(`/api/v1/admin/billing/reconcile/logs/${id}/resolve`, {
+    method: 'PUT',
+    body: JSON.stringify({note: note || undefined})
+  });
+};
+
+/**
+ * 获取计费商用就绪快照。
+ *
+ * @param windowHours 统计窗口（小时）
+ * @return 商用验收快照
+ */
+export const fetchBillingReadinessSnapshot = async (
+  windowHours?: number
+): Promise<BillingCommercialReadinessView> => {
+  const suffix = windowHours != null ? `?windowHours=${encodeURIComponent(String(windowHours))}` : '';
+  return request<BillingCommercialReadinessView>(`/api/v1/admin/billing/readiness/snapshot${suffix}`);
 };

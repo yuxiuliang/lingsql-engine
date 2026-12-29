@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import {computed, nextTick, reactive, ref, watch} from 'vue';
+import {computed, nextTick, reactive, ref, shallowRef, watch, type ComponentPublicInstance} from 'vue';
+import {useRouter} from 'vue-router';
 import {ElMessage, ElMessageBox} from 'element-plus';
 import {
   createTenant,
@@ -22,11 +23,17 @@ import {
   TenantLifecycleOpsTaskView,
   TenantLifecycleSummaryView,
   TenantLifecycleWorkbenchView,
+  TenantProvisioningReceipt,
   TenantUpdateRequest,
   TenantView,
   testTenantNotificationChannels,
   updateTenant
 } from '@/api/tenant';
+import {testTenantConnection} from '@/api/config';
+import {
+  fetchTenantFirstQuestionReadiness,
+  type TenantFirstQuestionReadinessView
+} from '@/api/tenant-readiness';
 import {BillingPlanView, fetchPlans} from '@/api/plan';
 import {fetchOrgTemplates, OrgTemplateView} from '@/api/organization';
 import {useAuthStore} from '@/store/auth';
@@ -37,10 +44,40 @@ import {
   DEFAULT_MYSQL_PORT,
   parseMysqlJdbcUrl
 } from '@/utils/mysql-jdbc';
+import TenantOnboardingReceiptDialog from './components/TenantOnboardingReceiptDialog.vue';
+import TenantReadinessDialog from './components/TenantReadinessDialog.vue';
 
+const router = useRouter();
 const authStore = useAuthStore();
 const NOTIFICATION_FILTER_STORAGE_KEY = 'lingsql:tenant-manage:notification-filters:v1';
 const NOTIFICATION_QUEUE_STATUS_STORAGE_KEY = 'lingsql:tenant-manage:notification-queue-status:v1';
+const ADMIN_PASSWORD_PATTERN = /^(?=.*[A-Za-z])(?=.*\d).{8,32}$/;
+
+const activeMainTab = shallowRef<'tenants' | 'notifications'>('tenants');
+const saving = shallowRef(false);
+const testDbLoading = shallowRef(false);
+const lifecycleSubmitting = shallowRef(false);
+const editingOriginalStatus = shallowRef<number | null>(null);
+const batchReadinessLoading = shallowRef(false);
+const readinessMap = reactive<Record<string, TenantFirstQuestionReadinessView>>({});
+const onboardingReceiptVisible = shallowRef(false);
+const onboardingReceipt = ref<TenantProvisioningReceipt | null>(null);
+const onboardingReadiness = shallowRef<TenantFirstQuestionReadinessView | undefined>(undefined);
+const onboardingReadinessLoading = shallowRef(false);
+const readinessDialogVisible = shallowRef(false);
+const readinessDialogTenant = ref<TenantView | null>(null);
+const readinessDialogLoading = shallowRef(false);
+
+const tenantFilter = reactive({
+  keyword: '',
+  lifecycleState: '',
+  status: '' as '' | '1' | '0'
+});
+const tenantPage = reactive({
+  page: 1,
+  size: 10
+});
+
 const tenants = ref<TenantView[]>([]);
 const lifecycleSummary = ref<TenantLifecycleSummaryView | null>(null);
 const lifecycleWorkbench = ref<TenantLifecycleWorkbenchView | null>(null);
@@ -74,10 +111,11 @@ const tenantNotificationFailureStats = ref<TenantNotificationChannelFailureStats
 const tenantRecentNotificationTests = ref<TenantNotificationChannelRecentTestView[]>([]);
 const notificationAnalysisUpdatedAt = ref('');
 const notificationSummaryTone = ref<'internal' | 'customer'>('internal');
-const notificationHealthSectionRef = ref<HTMLElement | null>(null);
-const notificationFailureStatsSectionRef = ref<HTMLElement | null>(null);
-const notificationRecentTestsSectionRef = ref<HTMLElement | null>(null);
-const tenantListSectionRef = ref<HTMLElement | null>(null);
+type SectionRefTarget = HTMLElement | ComponentPublicInstance | null;
+const notificationHealthSectionRef = ref<SectionRefTarget>(null);
+const notificationFailureStatsSectionRef = ref<SectionRefTarget>(null);
+const notificationRecentTestsSectionRef = ref<SectionRefTarget>(null);
+const tenantListSectionRef = ref<SectionRefTarget>(null);
 const notificationAnalysisSource = ref<null | {
   label: string;
   section: 'health' | 'failureStats' | 'recentTests' | 'tenantList';
@@ -389,6 +427,17 @@ const applyNotificationSectionRecommendations = (force = false) => {
   }
 };
 
+const resolveSectionDomElement = (target: SectionRefTarget): HTMLElement | null => {
+  if (!target) {
+    return null;
+  }
+  if (target instanceof HTMLElement) {
+    return target;
+  }
+  const el = target.$el;
+  return el instanceof HTMLElement ? el : null;
+};
+
 const scrollToNotificationSection = async (section: 'health' | 'failureStats' | 'recentTests' | 'tenantList') => {
   const refMap = {
     health: notificationHealthSectionRef,
@@ -396,6 +445,7 @@ const scrollToNotificationSection = async (section: 'health' | 'failureStats' | 
     recentTests: notificationRecentTestsSectionRef,
     tenantList: tenantListSectionRef
   };
+  activeMainTab.value = section === 'tenantList' ? 'tenants' : 'notifications';
   if (section === 'health') {
     notificationSectionState.health = true;
   }
@@ -406,8 +456,161 @@ const scrollToNotificationSection = async (section: 'health' | 'failureStats' | 
     notificationSectionState.recentTests = true;
   }
   await nextTick();
-  refMap[section].value?.scrollIntoView({behavior: 'smooth', block: 'start'});
+  await nextTick();
+  resolveSectionDomElement(refMap[section].value)?.scrollIntoView({behavior: 'smooth', block: 'start'});
 };
+
+const filteredTenants = computed(() => {
+  const keyword = tenantFilter.keyword.trim().toLowerCase();
+  return tenants.value.filter((tenant) => {
+    if (tenantFilter.lifecycleState && tenant.lifecycleState !== tenantFilter.lifecycleState) {
+      return false;
+    }
+    if (tenantFilter.status !== '' && String(tenant.status ?? 0) !== tenantFilter.status) {
+      return false;
+    }
+    if (!keyword) {
+      return true;
+    }
+    return [tenant.tenantName, tenant.tenantId, tenant.contactName, tenant.planName]
+      .filter(Boolean)
+      .some((value) => String(value).toLowerCase().includes(keyword));
+  });
+});
+
+const pagedTenants = computed(() => {
+  const start = (tenantPage.page - 1) * tenantPage.size;
+  return filteredTenants.value.slice(start, start + tenantPage.size);
+});
+
+const resetTenantFilters = () => {
+  tenantFilter.keyword = '';
+  tenantFilter.lifecycleState = '';
+  tenantFilter.status = '';
+  tenantPage.page = 1;
+};
+
+const handleTenantPageChange = (page: number) => {
+  tenantPage.page = page;
+  void preloadVisibleReadiness();
+};
+
+const handleTenantSizeChange = (size: number) => {
+  tenantPage.size = size;
+  tenantPage.page = 1;
+  void preloadVisibleReadiness();
+};
+
+const loadSingleTenantReadiness = async (tenantId: string): Promise<TenantFirstQuestionReadinessView | undefined> => {
+  if (!tenantId || !isSysAdmin.value) {
+    return undefined;
+  }
+  const view = await fetchTenantFirstQuestionReadiness(tenantId);
+  readinessMap[tenantId] = view;
+  return view;
+};
+
+const preloadVisibleReadiness = async (force = false) => {
+  if (!isSysAdmin.value) {
+    return;
+  }
+  const targets = pagedTenants.value
+    .map((item) => item.tenantId)
+    .filter((tenantId) => Boolean(tenantId) && (force || !readinessMap[tenantId]))
+    .slice(0, 10);
+  if (!targets.length) {
+    return;
+  }
+  const chunkSize = 4;
+  for (let index = 0; index < targets.length; index += chunkSize) {
+    const chunk = targets.slice(index, index + chunkSize);
+    await Promise.allSettled(chunk.map((tenantId) => loadSingleTenantReadiness(tenantId)));
+  }
+};
+
+const handleBatchRefreshReadiness = async () => {
+  if (!isSysAdmin.value || batchReadinessLoading.value) {
+    return;
+  }
+  batchReadinessLoading.value = true;
+  try {
+    await preloadVisibleReadiness(true);
+    ElMessage.success('当前页租户首问就绪状态已更新');
+  } finally {
+    batchReadinessLoading.value = false;
+  }
+};
+
+const handleOpenReadinessDialog = async (row: TenantView) => {
+  readinessDialogTenant.value = row;
+  readinessDialogVisible.value = true;
+  await handleRefreshReadinessDialog();
+};
+
+const handleRefreshReadinessDialog = async () => {
+  const tenantId = readinessDialogTenant.value?.tenantId;
+  if (!tenantId) {
+    return;
+  }
+  readinessDialogLoading.value = true;
+  try {
+    await loadSingleTenantReadiness(tenantId);
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '加载首问就绪检查失败');
+  } finally {
+    readinessDialogLoading.value = false;
+  }
+};
+
+const handleRefreshOnboardingReadiness = async () => {
+  const tenantId = onboardingReceipt.value?.tenantId;
+  if (!tenantId) {
+    return;
+  }
+  onboardingReadinessLoading.value = true;
+  try {
+    onboardingReadiness.value = await loadSingleTenantReadiness(tenantId);
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '加载首问就绪检查失败');
+  } finally {
+    onboardingReadinessLoading.value = false;
+  }
+};
+
+const getTenantReadiness = (tenantId?: string): TenantFirstQuestionReadinessView | undefined => {
+  if (!tenantId) {
+    return undefined;
+  }
+  return readinessMap[tenantId];
+};
+
+const getTenantBlockerCount = (tenantId?: string): number => {
+  const view = getTenantReadiness(tenantId);
+  if (!view) {
+    return 0;
+  }
+  return view.checks.filter((item) => !item.passed).length;
+};
+
+const handleNotificationTimeRangeChange = async (value: string[] | null) => {
+  notificationTimeRange.value = Array.isArray(value) ? value : [];
+  await Promise.all([loadNotificationFailureStats(), loadRecentNotificationTests()]);
+  if (notificationAnalysisDrawerVisible.value && notificationAnalysisTenant.value) {
+    await loadTenantNotificationAnalysis(notificationAnalysisTenant.value, false);
+  }
+};
+
+const goToPlanManage = async () => {
+  dialogVisible.value = false;
+  await router.push('/plan');
+};
+
+watch(
+  () => [tenantFilter.keyword, tenantFilter.lifecycleState, tenantFilter.status],
+  () => {
+    tenantPage.page = 1;
+  }
+);
 
 const notificationNextSteps = computed(() => {
   const steps: Array<{
@@ -1196,6 +1399,7 @@ const loadTenants = async () => {
   try {
     const list = await fetchTenants();
     tenants.value = [...list].sort((a, b) => (b.riskScore || 0) - (a.riskScore || 0));
+    void preloadVisibleReadiness();
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '加载租户失败');
   } finally {
@@ -1409,6 +1613,7 @@ const refreshTenantData = async () => {
  */
 const handleCreate = () => {
   editingId.value = null;
+  editingOriginalStatus.value = null;
   resetForm();
   initConfig.value = true;
   dialogVisible.value = true;
@@ -1423,6 +1628,7 @@ const handleCreate = () => {
  */
 const handleEdit = (row: TenantView) => {
   editingId.value = row.id;
+  editingOriginalStatus.value = row.status ?? 1;
   initConfig.value = false;
   form.tenantId = row.tenantId;
   form.tenantName = row.tenantName;
@@ -1431,7 +1637,7 @@ const handleEdit = (row: TenantView) => {
   form.contactName = row.contactName || '';
   form.contactPhone = row.contactPhone || '';
   form.contactEmail = row.contactEmail || '';
-  form.notificationChannels = row.notificationChannels || [];
+  form.notificationChannels = [...(row.notificationChannels || [])];
   form.expireTime = row.expireTime || '';
   form.planName = row.planName || '';
   dialogVisible.value = true;
@@ -1505,13 +1711,53 @@ const buildUpdatePayload = (): TenantUpdateRequest => {
  * @author 余炘洋
  * @date 2026-01-26
  */
+const handleTestInitConnection = async () => {
+  if (testDbLoading.value) {
+    return;
+  }
+  const jdbcUrl = validateInitJdbcUrl();
+  if (!jdbcUrl) {
+    return;
+  }
+  if (!form.username.trim() || !form.password) {
+    ElMessage.warning('请先填写数据库只读账号和密码');
+    return;
+  }
+  testDbLoading.value = true;
+  try {
+    const message = await testTenantConnection({
+      tenantId: form.tenantId || 'new-tenant-preview',
+      jdbcUrl,
+      username: form.username.trim(),
+      password: form.password,
+      driverClass: form.driverClass.trim() || DEFAULT_MYSQL_DRIVER_CLASS,
+      isolationMode: form.isolationMode,
+      logicColumn: form.logicColumn.trim() || undefined,
+      whiteListTables: form.whiteListTables.trim() || undefined,
+      whiteListColumns: form.whiteListColumns.trim() || undefined
+    });
+    ElMessage.success(message || '数据库连接测试通过');
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '数据库连接测试失败');
+  } finally {
+    testDbLoading.value = false;
+  }
+};
+
 const handleSave = async () => {
+  if (saving.value) {
+    return;
+  }
   if (!form.tenantName.trim()) {
     ElMessage.warning('请填写租户名称');
     return;
   }
   if (!editingId.value && (!form.adminUsername.trim() || !form.adminPassword)) {
     ElMessage.warning('请填写租户管理员账号和初始密码');
+    return;
+  }
+  if (!editingId.value && !ADMIN_PASSWORD_PATTERN.test(form.adminPassword)) {
+    ElMessage.warning('租户管理员初始密码需为 8-32 位，且必须同时包含字母和数字');
     return;
   }
   if (!editingId.value && !form.planName.trim()) {
@@ -1522,6 +1768,10 @@ const handleSave = async () => {
     ElMessage.warning('请填写数据库只读账号和密码');
     return;
   }
+  if (!editingId.value && form.isolationMode === 'LOGICAL' && !form.logicColumn.trim()) {
+    ElMessage.warning('逻辑隔离模式下必须填写逻辑隔离字段');
+    return;
+  }
   if (!editingId.value && (!form.whiteListTables.trim() || !form.whiteListColumns.trim())) {
     ElMessage.warning('请填写表白名单和字段白名单');
     return;
@@ -1530,19 +1780,44 @@ const handleSave = async () => {
   if (!editingId.value && !jdbcUrl) {
     return;
   }
+  if (editingId.value && editingOriginalStatus.value === 1 && form.status === 0) {
+    try {
+      await ElMessageBox.confirm(
+        `确认停用租户“${form.tenantName.trim()}”（${form.tenantId}）？停用后该租户账号登录与问数将被立即阻断。`,
+        '确认停用租户',
+        {type: 'warning', confirmButtonText: '确认停用', cancelButtonText: '取消'}
+      );
+    } catch (error) {
+      if (!isMessageBoxCancel(error)) {
+        ElMessage.error('停用确认异常');
+      }
+      return;
+    }
+  }
+  saving.value = true;
   try {
     if (editingId.value) {
       await updateTenant(editingId.value, buildUpdatePayload());
       ElMessage.success('租户已更新');
+      dialogVisible.value = false;
+      await refreshTenantData();
+      if (form.tenantId) {
+        void loadSingleTenantReadiness(form.tenantId);
+      }
     } else {
       const receipt = await createTenant(buildCreatePayload(jdbcUrl || undefined));
       authStore.setActiveTenant(receipt.tenantId, receipt.tenantName);
-      ElMessage.success(`租户 ${receipt.tenantId} 已完成 READY 开户`);
+      dialogVisible.value = false;
+      onboardingReceipt.value = receipt;
+      onboardingReadiness.value = undefined;
+      onboardingReceiptVisible.value = true;
+      void handleRefreshOnboardingReadiness();
+      await refreshTenantData();
     }
-    dialogVisible.value = false;
-    await refreshTenantData();
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '保存失败');
+  } finally {
+    saving.value = false;
   }
 };
 
@@ -1911,20 +2186,24 @@ const handleNotificationSuggestionAction = async (action?: string) => {
 const handleNotificationOverviewCardClick = async (key: string) => {
   if (key === 'configured_channels' || key === 'tenant_using_channels') {
     await loadNotificationHealth();
-    ElMessage.success('已刷新通知通道健康预检，请查看系统配置与风险租户。');
+    await scrollToNotificationSection('health');
+    ElMessage.success('已刷新并定位到通知通道健康预检区域');
     return;
   }
   if (key === 'notification_failures' || key === 'notification_success_rate') {
-    await loadNotificationFailureStats();
-    await loadRecentNotificationTests();
+    await Promise.all([loadNotificationFailureStats(), loadRecentNotificationTests()]);
     if (key === 'notification_failures') {
+      await scrollToNotificationSection('failureStats');
       const failedRecord = recentNotificationTests.value.find((item) => item.success !== true);
       if (failedRecord) {
         await handleOpenNotificationAnalysisByRecord(failedRecord);
         return;
       }
+      ElMessage.success('已定位到失败问题分布区域');
+      return;
     }
-    ElMessage.success('已刷新通知失败统计与最近记录，请继续下钻分析。');
+    await scrollToNotificationSection('failureStats');
+    ElMessage.success('已刷新并定位到失败问题分布区域');
   }
 };
 
@@ -2017,7 +2296,11 @@ const clearNotificationFilterChip = async (key: string) => {
  */
 const handleDelete = async (row: TenantView) => {
   try {
-    await ElMessageBox.confirm('确认删除该租户？', '提示', {type: 'warning'});
+    await ElMessageBox.confirm(
+      `确认删除租户“${row.tenantName}”（${row.tenantId}）？删除后该租户账号登录与数据问数将立即失效。`,
+      '确认删除租户',
+      {type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消'}
+    );
     await deleteTenant(row.id);
     ElMessage.success('租户已删除');
     await refreshTenantData();
@@ -2325,12 +2608,14 @@ const openLifecycleDialog = (row: TenantView) => {
  * @date 2026-02-27
  */
 const handleCustomExtend = async () => {
-  if (!lifecycleTargetTenant.value) {
+  if (!lifecycleTargetTenant.value || lifecycleSubmitting.value) {
     return;
   }
+  const target = lifecycleTargetTenant.value;
   const payload: TenantLifecycleExtendRequest = {
     activate: lifecycleForm.activate
   };
+  let summary = '';
   if (lifecycleForm.mode === 'days') {
     const days = Math.floor(Number(lifecycleForm.extendDays));
     if (!Number.isFinite(days) || days < 1) {
@@ -2338,20 +2623,38 @@ const handleCustomExtend = async () => {
       return;
     }
     payload.extendDays = days;
+    summary = `续期 ${days} 天`;
   } else {
     if (!lifecycleForm.expireTime) {
       ElMessage.warning('请选择目标到期时间');
       return;
     }
     payload.expireTime = lifecycleForm.expireTime;
+    summary = `调整到期时间至 ${lifecycleForm.expireTime}`;
   }
   try {
-    await extendTenantLifecycle(lifecycleTargetTenant.value.id, payload);
+    await ElMessageBox.confirm(
+      `确认对租户“${target.tenantName}”（${target.tenantId}）执行${summary}${payload.activate ? '并恢复启用服务' : ''}？`,
+      '确认租户续期',
+      {type: 'warning', confirmButtonText: '确认续期', cancelButtonText: '取消'}
+    );
+  } catch (error) {
+    if (!isMessageBoxCancel(error)) {
+      ElMessage.error('续期确认失败');
+    }
+    return;
+  }
+  lifecycleSubmitting.value = true;
+  try {
+    await extendTenantLifecycle(target.id, payload);
     ElMessage.success('租户续期成功');
     closeLifecycleDialog();
     await refreshTenantData();
+    void loadSingleTenantReadiness(target.tenantId);
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '续期失败');
+  } finally {
+    lifecycleSubmitting.value = false;
   }
 };
 
@@ -2374,6 +2677,22 @@ const closeLifecycleDialog = () => {
  * @date 2026-02-27
  */
 const handleExtend30Days = async (row: TenantView) => {
+  if (lifecycleSubmitting.value) {
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      `确认对租户“${row.tenantName}”（${row.tenantId}）快捷续期 30 天并恢复服务？`,
+      '确认快捷续期',
+      {type: 'warning', confirmButtonText: '确认续期', cancelButtonText: '取消'}
+    );
+  } catch (error) {
+    if (!isMessageBoxCancel(error)) {
+      ElMessage.error('续期确认失败');
+    }
+    return;
+  }
+  lifecycleSubmitting.value = true;
   try {
     await extendTenantLifecycle(row.id, {
       extendDays: 30,
@@ -2381,8 +2700,11 @@ const handleExtend30Days = async (row: TenantView) => {
     });
     ElMessage.success('已续期 30 天并恢复服务');
     await refreshTenantData();
+    void loadSingleTenantReadiness(row.tenantId);
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '续期失败');
+  } finally {
+    lifecycleSubmitting.value = false;
   }
 };
 
@@ -2394,12 +2716,31 @@ const handleExtend30Days = async (row: TenantView) => {
  * @date 2026-02-27
  */
 const handleReactivate = async (row: TenantView) => {
+  if (lifecycleSubmitting.value) {
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      `确认立即恢复租户“${row.tenantName}”（${row.tenantId}）的服务访问？`,
+      '确认恢复服务',
+      {type: 'warning', confirmButtonText: '确认恢复', cancelButtonText: '取消'}
+    );
+  } catch (error) {
+    if (!isMessageBoxCancel(error)) {
+      ElMessage.error('恢复确认失败');
+    }
+    return;
+  }
+  lifecycleSubmitting.value = true;
   try {
     await reactivateTenant(row.id);
     ElMessage.success('租户服务已恢复');
     await refreshTenantData();
+    void loadSingleTenantReadiness(row.tenantId);
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '恢复失败');
+  } finally {
+    lifecycleSubmitting.value = false;
   }
 };
 
@@ -2439,70 +2780,313 @@ refreshTenantData();
 
 <template>
   <div class="page">
-    <div class="page-title">租户管理</div>
-    <div class="page-desc">维护租户信息并执行初始化配置。</div>
-    <div class="summary-grid">
-      <el-card shadow="never" class="summary-card">
-        <div class="summary-label">总租户</div>
-        <div class="summary-value">{{ lifecycleSummary?.total ?? 0 }}</div>
-      </el-card>
-      <el-card shadow="never" class="summary-card">
-        <div class="summary-label">正常</div>
-        <div class="summary-value success">{{ lifecycleSummary?.active ?? 0 }}</div>
-      </el-card>
-      <el-card shadow="never" class="summary-card">
-        <div class="summary-label">即将到期</div>
-        <div class="summary-value warning">{{ lifecycleSummary?.expiringSoon ?? 0 }}</div>
-      </el-card>
-      <el-card shadow="never" class="summary-card">
-        <div class="summary-label">宽限期</div>
-        <div class="summary-value warning">{{ lifecycleSummary?.gracePeriod ?? 0 }}</div>
-      </el-card>
-      <el-card shadow="never" class="summary-card">
-        <div class="summary-label">已冻结</div>
-        <div class="summary-value danger">{{ lifecycleSummary?.suspended ?? 0 }}</div>
-      </el-card>
-      <el-card shadow="never" class="summary-card">
-        <div class="summary-label">已停用</div>
-        <div class="summary-value">{{ lifecycleSummary?.disabled ?? 0 }}</div>
-      </el-card>
-      <el-card shadow="never" class="summary-card">
-        <div class="summary-label">中高风险</div>
-        <div class="summary-value warning">{{ lifecycleSummary?.atRisk ?? 0 }}</div>
-      </el-card>
-      <el-card shadow="never" class="summary-card">
-        <div class="summary-label">高风险</div>
-        <div class="summary-value warning">{{ lifecycleSummary?.highRisk ?? 0 }}</div>
-      </el-card>
-      <el-card shadow="never" class="summary-card">
-        <div class="summary-label">严重风险</div>
-        <div class="summary-value danger">{{ lifecycleSummary?.criticalRisk ?? 0 }}</div>
-      </el-card>
+    <div class="page-header">
+      <div>
+        <div class="page-title">租户管理与开户交付</div>
+        <div class="page-desc">完成租户 READY 开户、核验首问五项就绪、跟进生命周期运营与通知通道治理。</div>
+      </div>
+      <div class="page-header-actions">
+        <el-button type="primary" :disabled="!isSysAdmin" @click="handleCreate">新增租户（READY 开户）</el-button>
+        <el-button :loading="loading" @click="refreshTenantData">全局刷新</el-button>
+      </div>
     </div>
 
-    <div class="summary-grid notification-summary-grid">
-      <el-card
-        v-for="item in notificationOverviewCards"
-        :key="item.key"
-        shadow="never"
-        :class="['summary-card', 'notification-summary-card', resolveSectionCardClass(item.statusType)]"
-        @click="handleNotificationOverviewCardClick(item.key)"
-      >
-        <div class="summary-card-header">
-          <div class="summary-label">{{ item.label }}</div>
-          <el-tag size="small" :type="item.statusType">{{ item.statusText }}</el-tag>
+    <el-tabs v-model="activeMainTab" type="border-card" class="main-tabs">
+      <el-tab-pane label="租户管理与开户" name="tenants">
+        <div class="summary-grid">
+          <el-card shadow="never" class="summary-card">
+            <div class="summary-label">总租户</div>
+            <div class="summary-value">{{ lifecycleSummary?.total ?? 0 }}</div>
+          </el-card>
+          <el-card shadow="never" class="summary-card">
+            <div class="summary-label">正常</div>
+            <div class="summary-value success">{{ lifecycleSummary?.active ?? 0 }}</div>
+          </el-card>
+          <el-card shadow="never" class="summary-card">
+            <div class="summary-label">即将到期</div>
+            <div class="summary-value warning">{{ lifecycleSummary?.expiringSoon ?? 0 }}</div>
+          </el-card>
+          <el-card shadow="never" class="summary-card">
+            <div class="summary-label">宽限期</div>
+            <div class="summary-value warning">{{ lifecycleSummary?.gracePeriod ?? 0 }}</div>
+          </el-card>
+          <el-card shadow="never" class="summary-card">
+            <div class="summary-label">已冻结</div>
+            <div class="summary-value danger">{{ lifecycleSummary?.suspended ?? 0 }}</div>
+          </el-card>
+          <el-card shadow="never" class="summary-card">
+            <div class="summary-label">已停用</div>
+            <div class="summary-value">{{ lifecycleSummary?.disabled ?? 0 }}</div>
+          </el-card>
+          <el-card shadow="never" class="summary-card">
+            <div class="summary-label">中高风险</div>
+            <div class="summary-value warning">{{ lifecycleSummary?.atRisk ?? 0 }}</div>
+          </el-card>
+          <el-card shadow="never" class="summary-card">
+            <div class="summary-label">高风险</div>
+            <div class="summary-value warning">{{ lifecycleSummary?.highRisk ?? 0 }}</div>
+          </el-card>
+          <el-card shadow="never" class="summary-card">
+            <div class="summary-label">严重风险</div>
+            <div class="summary-value danger">{{ lifecycleSummary?.criticalRisk ?? 0 }}</div>
+          </el-card>
         </div>
-        <div class="summary-value" :class="item.emphasisClass">{{ item.value }}</div>
-        <div class="summary-tip">点击后自动跳转到相关通知分析区域</div>
-      </el-card>
-    </div>
 
-    <div class="section-actions">
-      <el-radio-group v-model="notificationSummaryTone" size="small">
-        <el-radio-button value="internal">内部运营口径</el-radio-button>
-        <el-radio-button value="customer">客户同步口径</el-radio-button>
-      </el-radio-group>
-      <el-button size="small" type="primary" plain @click="handleCopyNotificationGlobalSummary">
+        <el-card ref="tenantListSectionRef" class="card tenant-list-card" shadow="never">
+          <div class="toolbar tenant-toolbar">
+            <div class="tenant-filter-row">
+              <el-input
+                v-model="tenantFilter.keyword"
+                placeholder="搜索租户名称 / ID / 联系人 / 套餐"
+                clearable
+                style="width: 260px"
+              />
+              <el-select v-model="tenantFilter.lifecycleState" placeholder="生命周期" clearable style="width: 140px">
+                <el-option label="正常" value="ACTIVE"/>
+                <el-option label="即将到期" value="EXPIRING_SOON"/>
+                <el-option label="宽限期" value="GRACE_PERIOD"/>
+                <el-option label="已冻结" value="SUSPENDED"/>
+                <el-option label="已停用" value="DISABLED"/>
+              </el-select>
+              <el-select v-model="tenantFilter.status" placeholder="状态" clearable style="width: 120px">
+                <el-option label="启用" value="1"/>
+                <el-option label="停用" value="0"/>
+              </el-select>
+              <el-button @click="resetTenantFilters">重置</el-button>
+            </div>
+            <div class="toolbar-actions">
+              <el-button
+                v-if="isSysAdmin"
+                plain
+                :loading="batchReadinessLoading"
+                @click="handleBatchRefreshReadiness"
+              >
+                核验当前页首问就绪
+              </el-button>
+              <el-button type="primary" :disabled="!isSysAdmin" @click="handleCreate">新增租户</el-button>
+              <el-button :loading="loading" @click="refreshTenantData">刷新</el-button>
+            </div>
+          </div>
+          <div class="toolbar-tip tenant-permission-tip" v-if="!isSysAdmin">仅系统管理员可管理租户。</div>
+
+          <el-table :data="pagedTenants" border v-loading="loading" empty-text="暂无匹配的租户记录">
+            <el-table-column prop="tenantId" label="租户ID" min-width="140"/>
+            <el-table-column prop="tenantName" label="租户名称" min-width="150"/>
+            <el-table-column label="首问五项就绪" width="140">
+              <template #default="scope">
+                <template v-if="getTenantReadiness(scope.row.tenantId)">
+                  <el-button
+                    link
+                    :type="getTenantReadiness(scope.row.tenantId)?.ready ? 'success' : 'danger'"
+                    @click="handleOpenReadinessDialog(scope.row)"
+                  >
+                    <el-tag
+                      :type="getTenantReadiness(scope.row.tenantId)?.ready ? 'success' : 'danger'"
+                      size="small"
+                    >
+                      {{ getTenantReadiness(scope.row.tenantId)?.ready ? '可以问数' : `阻断 ${getTenantBlockerCount(scope.row.tenantId)} 项` }}
+                    </el-tag>
+                  </el-button>
+                </template>
+                <el-button
+                  v-else
+                  link
+                  type="primary"
+                  size="small"
+                  :disabled="!isSysAdmin"
+                  @click="handleOpenReadinessDialog(scope.row)"
+                >
+                  点击核验
+                </el-button>
+              </template>
+            </el-table-column>
+            <el-table-column prop="planName" label="套餐" min-width="120"/>
+            <el-table-column prop="expireTime" label="到期时间" min-width="160"/>
+            <el-table-column prop="daysToExpire" label="剩余天数" width="110">
+              <template #default="scope">
+                <span>{{ resolveDaysToExpireText(scope.row.daysToExpire) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="lifecycleState" label="生命周期" width="110">
+              <template #default="scope">
+                <el-tag :type="resolveLifecycleType(scope.row.lifecycleState)">
+                  {{ resolveLifecycleText(scope.row.lifecycleState) }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="riskScore" label="风险分" width="82">
+              <template #default="scope">
+                <span class="risk-score">{{ scope.row.riskScore ?? 0 }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="riskLevel" label="流失风险" width="110">
+              <template #default="scope">
+                <el-tooltip :content="resolveRiskReasonText(scope.row.riskReasons)" placement="top">
+                  <el-tag :type="resolveRiskType(scope.row.riskLevel)">
+                    {{ resolveRiskText(scope.row.riskLevel) }}
+                  </el-tag>
+                </el-tooltip>
+              </template>
+            </el-table-column>
+            <el-table-column prop="contactName" label="联系人" min-width="110"/>
+            <el-table-column label="默认通知通道" min-width="170" show-overflow-tooltip>
+              <template #default="scope">
+                <template v-if="scope.row.notificationChannels?.length">
+                  <div class="channel-list">
+                    <el-tag
+                      v-for="channel in scope.row.notificationChannels"
+                      :key="`${scope.row.tenantId}-${channel}`"
+                      size="small"
+                      effect="plain"
+                    >
+                      {{ resolveNotificationChannelLabel(channel) }}
+                    </el-tag>
+                  </div>
+                  <div v-if="resolveTenantNotificationIssue(scope.row)" class="channel-risk-tip">
+                    缺少 {{ resolveTenantNotificationIssue(scope.row)?.unavailableChannels?.map(resolveNotificationChannelLabel).join(' / ') }}
+                  </div>
+                </template>
+                <span v-else>未配置</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="status" label="状态" width="84">
+              <template #default="scope">
+                <el-tag :type="resolveStatusType(scope.row.status)">
+                  {{ resolveStatusText(scope.row.status) }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="remark" label="备注" min-width="160" show-overflow-tooltip/>
+            <el-table-column label="操作" width="620" fixed="right">
+              <template #default="scope">
+                <div class="row-actions">
+                  <el-button size="small" type="success" plain :disabled="!isSysAdmin" @click="handleOpenReadinessDialog(scope.row)">首问就绪</el-button>
+                  <el-button size="small" :disabled="!isSysAdmin" @click="handleEdit(scope.row)">编辑</el-button>
+                  <el-button
+                    size="small"
+                    :disabled="!isSysAdmin"
+                    @click="handleOpenNotificationAnalysis(scope.row)"
+                  >
+                    通知分析
+                  </el-button>
+                  <el-button
+                    size="small"
+                    type="info"
+                    :disabled="!isSysAdmin || !scope.row.notificationChannels?.length || notificationTestLoading"
+                    @click="handleTestTenantNotificationChannels(scope.row)"
+                  >
+                    测试通知
+                  </el-button>
+                  <el-button size="small" type="warning" :disabled="!isSysAdmin || lifecycleSubmitting" @click="handleExtend30Days(scope.row)">续期30天</el-button>
+                  <el-button size="small" type="primary" :disabled="!isSysAdmin || lifecycleSubmitting" @click="openLifecycleDialog(scope.row)">自定义续期</el-button>
+                  <el-button
+                    v-if="shouldShowReactivate(scope.row)"
+                    size="small"
+                    type="success"
+                    :disabled="!isSysAdmin || lifecycleSubmitting"
+                    @click="handleReactivate(scope.row)"
+                  >
+                    恢复服务
+                  </el-button>
+                  <el-button size="small" type="danger" :disabled="!isSysAdmin" @click="handleDelete(scope.row)">删除</el-button>
+                </div>
+              </template>
+            </el-table-column>
+          </el-table>
+
+          <div class="pagination-bar">
+            <el-pagination
+              background
+              layout="total, sizes, prev, pager, next"
+              :total="filteredTenants.length"
+              :current-page="tenantPage.page"
+              :page-size="tenantPage.size"
+              @size-change="handleTenantSizeChange"
+              @current-change="handleTenantPageChange"
+            />
+          </div>
+        </el-card>
+
+        <el-card class="card workbench-card" shadow="never">
+          <template #header>
+            <div class="workbench-header">
+              <span>生命周期运营任务清单</span>
+              <span class="workbench-time">更新时间：{{ lifecycleWorkbench?.generatedAt || '--' }}</span>
+            </div>
+          </template>
+          <div class="workbench-metrics">
+            <el-tag type="danger">P0 {{ lifecycleWorkbench?.p0Count ?? 0 }}</el-tag>
+            <el-tag type="warning">P1 {{ lifecycleWorkbench?.p1Count ?? 0 }}</el-tag>
+            <el-tag type="info">P2 {{ lifecycleWorkbench?.p2Count ?? 0 }}</el-tag>
+            <span class="workbench-total">共 {{ lifecycleWorkbench?.totalTasks ?? 0 }} 条</span>
+          </div>
+          <el-empty v-if="(lifecycleWorkbench?.tasks || []).length === 0" description="暂无待处理运营任务"/>
+          <el-table
+            v-else
+            :data="lifecycleWorkbench?.tasks || []"
+            border
+            size="small"
+            v-loading="workbenchLoading"
+            max-height="360"
+          >
+            <el-table-column prop="priority" label="优先级" width="90">
+              <template #default="scope">
+                <el-tag :type="resolvePriorityType(scope.row.priority)">
+                  {{ resolvePriorityText(scope.row.priority) }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="tenantName" label="租户" min-width="140"/>
+            <el-table-column prop="lifecycleState" label="生命周期" width="120">
+              <template #default="scope">
+                <el-tag :type="resolveLifecycleType(scope.row.lifecycleState)">
+                  {{ resolveLifecycleText(scope.row.lifecycleState) }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="riskLevel" label="风险" width="140">
+              <template #default="scope">
+                <el-tag :type="resolveRiskType(scope.row.riskLevel)">
+                  {{ resolveRiskText(scope.row.riskLevel) }}({{ scope.row.riskScore }})
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="suggestedAction" label="建议动作" min-width="220"/>
+            <el-table-column prop="triggerReason" label="触发原因" min-width="220"/>
+            <el-table-column prop="slaHours" label="SLA(h)" width="80"/>
+            <el-table-column label="操作" width="100">
+              <template #default="scope">
+                <el-button type="primary" link @click="handleProcessTask(scope.row)">处理</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+        </el-card>
+      </el-tab-pane>
+
+      <el-tab-pane label="通知通道治理" name="notifications">
+        <div class="summary-grid notification-summary-grid">
+          <el-card
+            v-for="item in notificationOverviewCards"
+            :key="item.key"
+            shadow="never"
+            :class="['summary-card', 'notification-summary-card', resolveSectionCardClass(item.statusType)]"
+            @click="handleNotificationOverviewCardClick(item.key)"
+          >
+            <div class="summary-card-header">
+              <div class="summary-label">{{ item.label }}</div>
+              <el-tag size="small" :type="item.statusType">{{ item.statusText }}</el-tag>
+            </div>
+            <div class="summary-value" :class="item.emphasisClass">{{ item.value }}</div>
+            <div class="summary-tip">点击后自动刷新并滚动至对应分析区域</div>
+          </el-card>
+        </div>
+
+        <div class="section-actions">
+          <el-radio-group v-model="notificationSummaryTone" size="small">
+            <el-radio-button value="internal">内部运营口径</el-radio-button>
+            <el-radio-button value="customer">客户同步口径</el-radio-button>
+          </el-radio-group>
+          <el-button size="small" type="primary" plain @click="handleCopyNotificationGlobalSummary">
         复制全局通知摘要
       </el-button>
       <el-button size="small" @click="applyNotificationSectionRecommendations(true)">
@@ -2628,61 +3212,6 @@ refreshTenantData();
           </el-table-column>
         </el-table>
       </div>
-    </el-card>
-
-    <el-card class="card workbench-card" shadow="never">
-      <template #header>
-        <div class="workbench-header">
-          <span>运营任务清单</span>
-          <span class="workbench-time">更新时间：{{ lifecycleWorkbench?.generatedAt || '--' }}</span>
-        </div>
-      </template>
-      <div class="workbench-metrics">
-        <el-tag type="danger">P0 {{ lifecycleWorkbench?.p0Count ?? 0 }}</el-tag>
-        <el-tag type="warning">P1 {{ lifecycleWorkbench?.p1Count ?? 0 }}</el-tag>
-        <el-tag type="info">P2 {{ lifecycleWorkbench?.p2Count ?? 0 }}</el-tag>
-        <span class="workbench-total">共 {{ lifecycleWorkbench?.totalTasks ?? 0 }} 条</span>
-      </div>
-      <el-empty v-if="(lifecycleWorkbench?.tasks || []).length === 0" description="暂无待处理运营任务"/>
-      <el-table
-        v-else
-        :data="lifecycleWorkbench?.tasks || []"
-        border
-        size="small"
-        v-loading="workbenchLoading"
-        max-height="360"
-      >
-        <el-table-column prop="priority" label="优先级" width="90">
-          <template #default="scope">
-            <el-tag :type="resolvePriorityType(scope.row.priority)">
-              {{ resolvePriorityText(scope.row.priority) }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="tenantName" label="租户" min-width="140"/>
-        <el-table-column prop="lifecycleState" label="生命周期" width="120">
-          <template #default="scope">
-            <el-tag :type="resolveLifecycleType(scope.row.lifecycleState)">
-              {{ resolveLifecycleText(scope.row.lifecycleState) }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="riskLevel" label="风险" width="140">
-          <template #default="scope">
-            <el-tag :type="resolveRiskType(scope.row.riskLevel)">
-              {{ resolveRiskText(scope.row.riskLevel) }}({{ scope.row.riskScore }})
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="suggestedAction" label="建议动作" min-width="220"/>
-        <el-table-column prop="triggerReason" label="触发原因" min-width="220"/>
-        <el-table-column prop="slaHours" label="SLA(h)" width="80"/>
-        <el-table-column label="操作" width="100">
-          <template #default="scope">
-            <el-button type="primary" link @click="handleProcessTask(scope.row)">处理</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
     </el-card>
 
     <el-card :class="['card', 'channel-guidance-card', resolveSectionCardClass(notificationSectionMeta.guidance.type)]" shadow="never">
@@ -2909,6 +3438,7 @@ refreshTenantData();
           end-placeholder="结束时间"
           value-format="YYYY-MM-DD HH:mm:ss"
           style="width: 360px"
+          @change="handleNotificationTimeRangeChange"
         />
         <div class="toolbar-tip">失败统计、最近记录和单租户通知分析共用这一时间窗口。</div>
       </div>
@@ -3064,6 +3594,22 @@ refreshTenantData();
       </div>
       <div
         v-show="notificationSectionState.recentTests"
+        v-if="notificationFilterChips.length"
+        class="filter-chips-bar"
+      >
+        <span class="toolbar-tip">已启用筛选：</span>
+        <el-tag
+          v-for="chip in notificationFilterChips"
+          :key="chip.key"
+          size="small"
+          closable
+          @close="clearNotificationFilterChip(chip.key)"
+        >
+          {{ chip.label }}
+        </el-tag>
+      </div>
+      <div
+        v-show="notificationSectionState.recentTests"
         v-if="!recentNotificationTests.length && !recentNotificationTestsLoading"
         class="empty-state-block"
       >
@@ -3140,112 +3686,8 @@ refreshTenantData();
         </el-table-column>
       </el-table>
     </el-card>
-
-    <el-card ref="tenantListSectionRef" class="card" shadow="never">
-      <div class="toolbar">
-        <div class="toolbar-actions">
-          <el-button type="primary" :disabled="!isSysAdmin" @click="handleCreate">新增租户</el-button>
-          <el-button @click="refreshTenantData">刷新</el-button>
-        </div>
-        <div class="toolbar-tip" v-if="!isSysAdmin">仅系统管理员可管理租户。</div>
-      </div>
-
-      <el-table :data="tenants" border v-loading="loading">
-        <el-table-column prop="tenantId" label="租户ID" min-width="140"/>
-        <el-table-column prop="tenantName" label="租户名称" min-width="160"/>
-        <el-table-column prop="planName" label="套餐" min-width="120"/>
-        <el-table-column prop="expireTime" label="到期时间" min-width="160"/>
-        <el-table-column prop="daysToExpire" label="剩余天数" width="120">
-          <template #default="scope">
-            <span>{{ resolveDaysToExpireText(scope.row.daysToExpire) }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column prop="lifecycleState" label="生命周期" min-width="120">
-          <template #default="scope">
-            <el-tag :type="resolveLifecycleType(scope.row.lifecycleState)">
-              {{ resolveLifecycleText(scope.row.lifecycleState) }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="riskScore" label="风险分" width="90">
-          <template #default="scope">
-            <span class="risk-score">{{ scope.row.riskScore ?? 0 }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column prop="riskLevel" label="流失风险" min-width="120">
-          <template #default="scope">
-            <el-tooltip :content="resolveRiskReasonText(scope.row.riskReasons)" placement="top">
-              <el-tag :type="resolveRiskType(scope.row.riskLevel)">
-                {{ resolveRiskText(scope.row.riskLevel) }}
-              </el-tag>
-            </el-tooltip>
-          </template>
-        </el-table-column>
-        <el-table-column prop="contactName" label="联系人" min-width="120"/>
-        <el-table-column label="默认通知通道" min-width="180" show-overflow-tooltip>
-          <template #default="scope">
-            <template v-if="scope.row.notificationChannels?.length">
-              <div class="channel-list">
-                <el-tag
-                  v-for="channel in scope.row.notificationChannels"
-                  :key="`${scope.row.tenantId}-${channel}`"
-                  size="small"
-                  effect="plain"
-                >
-                  {{ resolveNotificationChannelLabel(channel) }}
-                </el-tag>
-              </div>
-              <div v-if="resolveTenantNotificationIssue(scope.row)" class="channel-risk-tip">
-                缺少 {{ resolveTenantNotificationIssue(scope.row)?.unavailableChannels?.map(resolveNotificationChannelLabel).join(' / ') }}
-              </div>
-            </template>
-            <span v-else>未配置</span>
-          </template>
-        </el-table-column>
-        <el-table-column prop="status" label="状态" width="90">
-          <template #default="scope">
-            <el-tag :type="resolveStatusType(scope.row.status)">
-              {{ resolveStatusText(scope.row.status) }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="remark" label="备注" min-width="180"/>
-        <el-table-column label="操作" width="590">
-          <template #default="scope">
-            <div class="row-actions">
-              <el-button size="small" :disabled="!isSysAdmin" @click="handleEdit(scope.row)">编辑</el-button>
-              <el-button
-                size="small"
-                :disabled="!isSysAdmin"
-                @click="handleOpenNotificationAnalysis(scope.row)"
-              >
-                通知分析
-              </el-button>
-              <el-button
-                size="small"
-                type="info"
-                :disabled="!isSysAdmin || !scope.row.notificationChannels?.length || notificationTestLoading"
-                @click="handleTestTenantNotificationChannels(scope.row)"
-              >
-                测试通知
-              </el-button>
-              <el-button size="small" type="warning" :disabled="!isSysAdmin" @click="handleExtend30Days(scope.row)">续期30天</el-button>
-              <el-button size="small" type="primary" :disabled="!isSysAdmin" @click="openLifecycleDialog(scope.row)">自定义续期</el-button>
-              <el-button
-                v-if="shouldShowReactivate(scope.row)"
-                size="small"
-                type="success"
-                :disabled="!isSysAdmin"
-                @click="handleReactivate(scope.row)"
-              >
-                恢复服务
-              </el-button>
-              <el-button size="small" type="danger" :disabled="!isSysAdmin" @click="handleDelete(scope.row)">删除</el-button>
-            </div>
-          </template>
-        </el-table-column>
-      </el-table>
-    </el-card>
+      </el-tab-pane>
+    </el-tabs>
 
     <el-dialog v-model="dialogVisible" :title="editingId ? '编辑租户' : '新增租户'" width="640px" :close-on-click-modal="false">
       <el-form label-width="120px">
@@ -3305,7 +3747,13 @@ refreshTenantData();
           <el-select v-model="form.planName" placeholder="请选择套餐" filterable clearable style="width: 100%">
             <el-option v-for="plan in selectablePlanOptions" :key="plan" :label="plan" :value="plan"/>
           </el-select>
-          <div v-if="!editingId" class="form-tip">READY 开户仅允许选择已启用且初始余额为正的套餐。</div>
+          <div v-if="!editingId && selectablePlanOptions.length === 0" class="plan-empty-alert">
+            <el-alert type="warning" :closable="false" show-icon>
+              <template #title>暂无可用于 READY 开户的套餐（需启用且默认余额大于 0）</template>
+              <el-button link type="primary" size="small" @click="goToPlanManage">去套餐管理新增可用套餐</el-button>
+            </el-alert>
+          </div>
+          <div v-else-if="!editingId" class="form-tip">READY 开户仅允许选择已启用且初始余额为正的套餐。</div>
         </el-form-item>
         <el-form-item label="状态">
           <el-tag v-if="!editingId" type="success">启用（READY）</el-tag>
@@ -3319,10 +3767,10 @@ refreshTenantData();
         </el-form-item>
         <template v-if="!editingId">
           <el-divider content-position="left">初始化配置</el-divider>
-          <el-form-item label="管理员账号">
+          <el-form-item label="管理员账号" required>
             <el-input v-model="form.adminUsername" maxlength="64" placeholder="租户首个登录账号" autocomplete="off"/>
           </el-form-item>
-          <el-form-item label="管理员密码">
+          <el-form-item label="管理员密码" required>
             <el-input
               v-model="form.adminPassword"
               type="password"
@@ -3381,18 +3829,18 @@ refreshTenantData();
               <div class="form-tip">默认按 MySQL 自动拼接地址，不会写 JDBC 时只填主机、端口和数据库名即可。</div>
             </el-form-item>
             <template v-if="jdbcManualMode">
-              <el-form-item label="JDBC地址">
+              <el-form-item label="JDBC地址" required>
                 <el-input v-model="form.jdbcUrl" placeholder="jdbc:mysql://127.0.0.1:3306/demo"/>
               </el-form-item>
             </template>
             <template v-else>
-              <el-form-item label="数据库主机">
+              <el-form-item label="数据库主机" required>
                 <el-input v-model="jdbcForm.host" placeholder="127.0.0.1 或 db.example.com"/>
               </el-form-item>
               <el-form-item label="端口">
                 <el-input v-model="jdbcForm.port" placeholder="3306"/>
               </el-form-item>
-              <el-form-item label="数据库名">
+              <el-form-item label="数据库名" required>
                 <el-input v-model="jdbcForm.databaseName" placeholder="demo"/>
               </el-form-item>
               <el-form-item label="连接参数">
@@ -3405,17 +3853,18 @@ refreshTenantData();
                 <el-input :model-value="jdbcPreview" readonly placeholder="根据上面的字段自动生成"/>
               </el-form-item>
             </template>
-            <el-form-item label="账号">
-              <el-input v-model="form.username" placeholder="数据库账号"/>
+            <el-form-item label="账号" required>
+              <el-input v-model="form.username" placeholder="数据库只读账号"/>
             </el-form-item>
-            <el-form-item label="密码">
+            <el-form-item label="密码" required>
               <el-input v-model="form.password" type="password" placeholder="数据库密码" show-password autocomplete="new-password"/>
             </el-form-item>
             <el-form-item label="驱动类">
               <el-input v-model="form.driverClass" placeholder="com.mysql.cj.jdbc.Driver"/>
             </el-form-item>
-            <el-form-item label="逻辑字段">
+            <el-form-item label="逻辑字段" :required="form.isolationMode === 'LOGICAL'">
               <el-input v-model="form.logicColumn" placeholder="tenant_id"/>
+              <div v-if="form.isolationMode !== 'LOGICAL'" class="form-tip">仅逻辑隔离模式下生效。</div>
             </el-form-item>
             <el-form-item label="表白名单" required>
               <el-input v-model="form.whiteListTables" placeholder="orders,customers"/>
@@ -3431,7 +3880,8 @@ refreshTenantData();
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="handleSave">保存</el-button>
+        <el-button v-if="!editingId" :loading="testDbLoading" @click="handleTestInitConnection">测试连接</el-button>
+        <el-button type="primary" :loading="saving" @click="handleSave">保存</el-button>
       </template>
     </el-dialog>
 
@@ -3442,8 +3892,8 @@ refreshTenantData();
         </el-form-item>
         <el-form-item label="续期方式">
           <el-radio-group v-model="lifecycleForm.mode">
-            <el-radio-button label="days">按天数续期</el-radio-button>
-            <el-radio-button label="date">指定到期时间</el-radio-button>
+            <el-radio-button value="days">按天数续期</el-radio-button>
+            <el-radio-button value="date">指定到期时间</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <el-form-item v-if="lifecycleForm.mode === 'days'" label="续期天数">
@@ -3465,9 +3915,25 @@ refreshTenantData();
       </el-form>
       <template #footer>
         <el-button @click="closeLifecycleDialog">取消</el-button>
-        <el-button type="primary" @click="handleCustomExtend">确认续期</el-button>
+        <el-button type="primary" :loading="lifecycleSubmitting" @click="handleCustomExtend">确认续期</el-button>
       </template>
     </el-dialog>
+
+    <TenantOnboardingReceiptDialog
+      v-model="onboardingReceiptVisible"
+      :receipt="onboardingReceipt"
+      :readiness="onboardingReadiness"
+      :readiness-loading="onboardingReadinessLoading"
+      @refresh-readiness="handleRefreshOnboardingReadiness"
+    />
+
+    <TenantReadinessDialog
+      v-model="readinessDialogVisible"
+      :tenant="readinessDialogTenant"
+      :readiness="readinessDialogTenant ? getTenantReadiness(readinessDialogTenant.tenantId) : undefined"
+      :loading="readinessDialogLoading"
+      @refresh="handleRefreshReadinessDialog"
+    />
 
     <el-dialog v-model="notificationTestDialogVisible" title="通知通道测试结果" width="720px" :close-on-click-modal="false">
       <template v-if="notificationTestResult">
@@ -3816,6 +4282,66 @@ refreshTenantData();
 <style scoped>
 .page {
   padding: 24px;
+}
+
+.page-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.page-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.main-tabs {
+  border-radius: 12px;
+}
+
+.tenant-list-card {
+  margin-bottom: 16px;
+}
+
+.tenant-toolbar {
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+
+.tenant-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tenant-permission-tip {
+  margin-bottom: 12px;
+}
+
+.pagination-bar {
+  margin-top: 16px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.filter-chips-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.plan-empty-alert {
+  margin-top: 8px;
+  width: 100%;
 }
 
 .page-title {

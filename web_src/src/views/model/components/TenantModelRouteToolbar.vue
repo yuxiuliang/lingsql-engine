@@ -7,6 +7,7 @@ interface Props {
   selectedCount: number;
   loading: boolean;
   saving: boolean;
+  tenantDisabled?: boolean;
 }
 
 interface Emits {
@@ -33,9 +34,8 @@ const emit = defineEmits<Emits>();
         <el-option
           v-for="tenant in tenants"
           :key="tenant.tenantId"
-          :label="`${tenant.tenantName}（${tenant.tenantId}）`"
+          :label="`${tenant.tenantName}（${tenant.tenantId}）${tenant.status !== 1 ? ' [已停用]' : ''}`"
           :value="tenant.tenantId"
-          :disabled="tenant.status !== 1"
         />
       </el-select>
       <el-tag size="small" type="info">已授权 {{ selectedCount }} 个</el-tag>
@@ -45,7 +45,7 @@ const emit = defineEmits<Emits>();
       <el-button
         type="primary"
         :loading="saving"
-        :disabled="!selectedTenantId || selectedCount === 0"
+        :disabled="!selectedTenantId || selectedCount === 0 || tenantDisabled"
         @click="emit('save')"
       >保存授权</el-button>
     </div>

@@ -78,6 +78,13 @@ export const useTenantModelRoutes = (options: UseTenantModelRoutesOptions = {}) 
     tenantName: tenant.tenantName,
     status: tenant.status
   })));
+  const selectedTenantDisabled = computed(() => {
+    if (!selectedTenantId.value) {
+      return false;
+    }
+    const tenant = tenants.value.find((item) => item.tenantId === selectedTenantId.value);
+    return tenant !== undefined && tenant.status !== 1;
+  });
 
   const initialize = async () => {
     loading.value = true;
@@ -145,6 +152,9 @@ export const useTenantModelRoutes = (options: UseTenantModelRoutesOptions = {}) 
     if (!selectedTenantId.value) {
       throw new Error('请先选择租户');
     }
+    if (selectedTenantDisabled.value) {
+      throw new Error('当前租户处于停用状态，请先在租户管理恢复启用后再调整模型授权');
+    }
     const commands: TenantModelRouteCommand[] = routes.value
       .map((route) => ({
         modelConfigId: route.modelConfigId,
@@ -195,7 +205,7 @@ export const useTenantModelRoutes = (options: UseTenantModelRoutesOptions = {}) 
 
   const applyPreferredTenant = async (tenantId: string, force = false) => {
     const normalizedTenantId = tenantId?.trim() ?? '';
-    const tenant = tenants.value.find((item) => item.tenantId === normalizedTenantId && item.status === 1);
+    const tenant = tenants.value.find((item) => item.tenantId === normalizedTenantId);
     if (!tenant) {
       tenantFactsRequestVersion += 1;
       selectedTenantId.value = '';
@@ -232,6 +242,7 @@ export const useTenantModelRoutes = (options: UseTenantModelRoutesOptions = {}) 
     tenantOptions,
     rows,
     selectedTenantId: readonly(selectedTenantId),
+    selectedTenantDisabled,
     loading: readonly(loading),
     saving: readonly(saving),
     selectedCount,

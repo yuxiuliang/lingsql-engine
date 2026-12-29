@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import {computed, reactive, ref, watch} from 'vue';
+import {computed, reactive, ref, shallowRef, watch} from 'vue';
 import {ElMessage, ElMessageBox} from 'element-plus';
 import {
   createLexiconItem,
@@ -8,12 +8,17 @@ import {
   SemanticLexiconItem,
   updateLexiconItem
 } from '@/api/config';
+import {refreshTenantSemantic} from '@/api/admin';
 import {useAuthStore} from '@/store/auth';
 
 const lexiconItems = ref<SemanticLexiconItem[]>([]);
-const loading = ref(false);
-const dialogVisible = ref(false);
-const editingId = ref<number | null>(null);
+const loading = shallowRef(false);
+const saving = shallowRef(false);
+const refreshingSemantic = shallowRef(false);
+const dialogVisible = shallowRef(false);
+const editingId = shallowRef<number | null>(null);
+const keyword = shallowRef('');
+const statusFilter = shallowRef<'' | '1' | '0'>('');
 const authStore = useAuthStore();
 
 const form = reactive<SemanticLexiconItem>({
@@ -24,52 +29,20 @@ const form = reactive<SemanticLexiconItem>({
   status: 1
 });
 
-/**
- * 判断是否系统管理员。
- *
- * @author 余炘洋
- * @date 2026-01-26
- */
-const isSysAdmin = computed(() => {
-  return (authStore.roles || []).some((role) => ['SYS_ADMIN', 'SUPER_ADMIN'].includes(role));
-});
+const isSysAdmin = computed(() => authStore.isSysAdmin);
 
-/**
- * 当前选中租户ID。
- *
- * @author 余炘洋
- * @date 2026-01-26
- */
 const activeTenantId = computed(() => {
   return isSysAdmin.value ? authStore.activeTenantId : authStore.tenantId;
 });
 
-/**
- * 当前租户名称。
- *
- * @author 余炘洋
- * @date 2026-01-26
- */
 const activeTenantName = computed(() => {
   return isSysAdmin.value ? authStore.activeTenantName : authStore.tenantName;
 });
 
-/**
- * 判断是否已选择租户。
- *
- * @author 余炘洋
- * @date 2026-01-26
- */
 const hasTenantSelected = computed(() => {
   return !isSysAdmin.value || !!authStore.activeTenantId;
 });
 
-/**
- * 解析表单租户展示名称。
- *
- * @author 余炘洋
- * @date 2026-01-26
- */
 const formTenantLabel = computed(() => {
   if (!form.tenantId) {
     return '全局';
@@ -80,14 +53,21 @@ const formTenantLabel = computed(() => {
   return form.tenantId;
 });
 
-/**
- * 判断是否允许操作记录。
- *
- * @param row 语义字典
- * @return 是否允许操作
- * @author 余炘洋
- * @date 2026-01-26
- */
+const filteredLexiconItems = computed(() => {
+  const key = keyword.value.trim().toLowerCase();
+  return lexiconItems.value.filter((item) => {
+    if (statusFilter.value !== '' && String(item.status ?? 0) !== statusFilter.value) {
+      return false;
+    }
+    if (!key) {
+      return true;
+    }
+    return [item.term, item.mapping, item.description]
+      .filter(Boolean)
+      .some((value) => String(value).toLowerCase().includes(key));
+  });
+});
+
 const canManageRow = (row: SemanticLexiconItem) => {
   if (isSysAdmin.value) {
     return true;
@@ -95,13 +75,6 @@ const canManageRow = (row: SemanticLexiconItem) => {
   return !!row.tenantId;
 };
 
-/**
- * 构建空语义字典配置。
- *
- * @return 语义字典
- * @author 余炘洋
- * @date 2026-01-23
- */
 const buildEmptyLexicon = (): SemanticLexiconItem => ({
   tenantId: '',
   term: '',
@@ -110,12 +83,6 @@ const buildEmptyLexicon = (): SemanticLexiconItem => ({
   status: 1
 });
 
-/**
- * 加载语义字典列表。
- *
- * @author 余炘洋
- * @date 2026-01-23
- */
 const loadLexicon = async () => {
   if (!hasTenantSelected.value) {
     lexiconItems.value = [];
@@ -132,12 +99,6 @@ const loadLexicon = async () => {
   }
 };
 
-/**
- * 新增语义字典。
- *
- * @author 余炘洋
- * @date 2026-01-23
- */
 const handleCreate = () => {
   if (!hasTenantSelected.value) {
     ElMessage.warning('请先选择要管理的租户');
@@ -149,13 +110,6 @@ const handleCreate = () => {
   dialogVisible.value = true;
 };
 
-/**
- * 编辑语义字典。
- *
- * @param row 语义字典
- * @author 余炘洋
- * @date 2026-01-23
- */
 const handleEdit = (row: SemanticLexiconItem) => {
   if (!canManageRow(row)) {
     ElMessage.warning('无权限编辑全局术语');
@@ -166,14 +120,8 @@ const handleEdit = (row: SemanticLexiconItem) => {
   dialogVisible.value = true;
 };
 
-/**
- * 保存语义字典。
- *
- * @author 余炘洋
- * @date 2026-01-23
- */
 const handleSave = async () => {
-  if (!form.term || !form.mapping) {
+  if (!form.term?.trim() || !form.mapping?.trim()) {
     ElMessage.warning('请填写术语和映射表达式');
     return;
   }
@@ -181,31 +129,31 @@ const handleSave = async () => {
     ElMessage.warning('请先选择租户');
     return;
   }
+  saving.value = true;
   try {
-    if (!editingId.value) {
-      form.tenantId = activeTenantId.value || '';
-    }
+    const payload: SemanticLexiconItem = {
+      ...form,
+      tenantId: editingId.value ? form.tenantId : (activeTenantId.value || ''),
+      term: form.term.trim(),
+      mapping: form.mapping.trim(),
+      description: form.description?.trim() || ''
+    };
     if (editingId.value) {
-      await updateLexiconItem(editingId.value, form);
+      await updateLexiconItem(editingId.value, payload);
       ElMessage.success('语义字典已更新');
     } else {
-      await createLexiconItem(form);
+      await createLexiconItem(payload);
       ElMessage.success('语义字典已创建');
     }
     dialogVisible.value = false;
     await loadLexicon();
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '保存失败');
+  } finally {
+    saving.value = false;
   }
 };
 
-/**
- * 删除语义字典。
- *
- * @param row 语义字典
- * @author 余炘洋
- * @date 2026-01-23
- */
 const handleDelete = async (row: SemanticLexiconItem) => {
   if (!row.id) {
     return;
@@ -215,7 +163,7 @@ const handleDelete = async (row: SemanticLexiconItem) => {
     return;
   }
   try {
-    await ElMessageBox.confirm('确认删除该语义字典？', '提示', {type: 'warning'});
+    await ElMessageBox.confirm(`确认删除语义术语“${row.term}”？`, '确认删除', {type: 'warning'});
     await deleteLexiconItem(row.id);
     ElMessage.success('语义字典已删除');
     await loadLexicon();
@@ -226,48 +174,39 @@ const handleDelete = async (row: SemanticLexiconItem) => {
   }
 };
 
-/**
- * 解析状态文本。
- *
- * @param status 状态值
- * @return 文本
- * @author 余炘洋
- * @date 2026-01-23
- */
+const handleRefreshSemantic = async () => {
+  if (!activeTenantId.value || refreshingSemantic.value) {
+    return;
+  }
+  refreshingSemantic.value = true;
+  try {
+    const message = await refreshTenantSemantic(activeTenantId.value);
+    ElMessage.success(message || '语义缓存已刷新');
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '刷新语义缓存失败');
+  } finally {
+    refreshingSemantic.value = false;
+  }
+};
+
 const resolveStatusText = (status?: number) => {
   return status === 1 ? '启用' : '停用';
 };
 
-/**
- * 解析状态颜色。
- *
- * @param status 状态值
- * @return 标签类型
- * @author 余炘洋
- * @date 2026-01-23
- */
 const resolveStatusType = (status?: number) => {
   return status === 1 ? 'success' : 'info';
 };
 
-/**
- * 判断是否为确认弹窗取消。
- *
- * @param error 异常对象
- * @return 是否取消
- * @author 余炘洋
- * @date 2026-01-23
- */
 const isMessageBoxCancel = (error: unknown) => {
   return error === 'cancel' || error === 'close';
 };
 
 watch(activeTenantId, () => {
   dialogVisible.value = false;
-  loadLexicon();
+  void loadLexicon();
 });
 
-loadLexicon();
+void loadLexicon();
 </script>
 
 <template>
@@ -277,10 +216,25 @@ loadLexicon();
     </div>
     <template v-else>
       <div class="toolbar">
-        <el-button type="primary" @click="handleCreate">新增术语</el-button>
-        <el-button @click="loadLexicon">刷新</el-button>
+        <div class="toolbar-left">
+          <el-input
+            v-model="keyword"
+            placeholder="搜索术语 / 映射表达式 / 描述"
+            clearable
+            style="width: 260px"
+          />
+          <el-select v-model="statusFilter" placeholder="状态" clearable style="width: 120px">
+            <el-option label="启用" value="1"/>
+            <el-option label="停用" value="0"/>
+          </el-select>
+        </div>
+        <div class="toolbar-right">
+          <el-button type="primary" @click="handleCreate">新增术语</el-button>
+          <el-button :loading="refreshingSemantic" @click="handleRefreshSemantic">刷新语义缓存</el-button>
+          <el-button :loading="loading" @click="loadLexicon">刷新</el-button>
+        </div>
       </div>
-      <el-table :data="lexiconItems" border v-loading="loading">
+      <el-table :data="filteredLexiconItems" border v-loading="loading" empty-text="暂无匹配的语义字典条目">
         <el-table-column label="范围" min-width="120">
           <template #default="scope">
             <el-tag :type="scope.row.tenantId ? 'success' : 'info'">
@@ -290,14 +244,14 @@ loadLexicon();
           </template>
         </el-table-column>
         <el-table-column prop="term" label="术语" min-width="140"/>
-        <el-table-column prop="mapping" label="映射表达式" min-width="220"/>
-        <el-table-column prop="description" label="描述" min-width="180"/>
+        <el-table-column prop="mapping" label="映射表达式" min-width="220" show-overflow-tooltip/>
+        <el-table-column prop="description" label="描述" min-width="180" show-overflow-tooltip/>
         <el-table-column prop="status" label="状态" width="90">
           <template #default="scope">
             <el-tag :type="resolveStatusType(scope.row.status)">{{ resolveStatusText(scope.row.status) }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="160">
+        <el-table-column label="操作" width="160" fixed="right">
           <template #default="scope">
             <el-button size="small" :disabled="!canManageRow(scope.row)" @click="handleEdit(scope.row)">编辑</el-button>
             <el-button size="small" type="danger" :disabled="!canManageRow(scope.row)" @click="handleDelete(scope.row)">
@@ -307,15 +261,15 @@ loadLexicon();
         </el-table-column>
       </el-table>
 
-      <el-dialog v-model="dialogVisible" title="语义字典" width="560px" :close-on-click-modal="false">
+      <el-dialog v-model="dialogVisible" :title="editingId ? '编辑语义字典' : '新增语义字典'" width="560px" :close-on-click-modal="false">
         <el-form label-width="120px">
           <el-form-item label="所属租户">
             <el-tag :type="form.tenantId ? 'success' : 'info'">{{ formTenantLabel }}</el-tag>
           </el-form-item>
-          <el-form-item label="术语">
+          <el-form-item label="术语" required>
             <el-input v-model="form.term" placeholder="例如：订单金额"/>
           </el-form-item>
-          <el-form-item label="映射表达式">
+          <el-form-item label="映射表达式" required>
             <el-input v-model="form.mapping" placeholder="例如：sum(order_amount)"/>
           </el-form-item>
           <el-form-item label="描述">
@@ -330,7 +284,7 @@ loadLexicon();
         </el-form>
         <template #footer>
           <el-button @click="dialogVisible = false">取消</el-button>
-          <el-button type="primary" @click="handleSave">保存</el-button>
+          <el-button type="primary" :loading="saving" @click="handleSave">保存</el-button>
         </template>
       </el-dialog>
     </template>
@@ -347,8 +301,19 @@ loadLexicon();
 
 .toolbar {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 12px;
+}
+
+.toolbar-left,
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .empty-state {

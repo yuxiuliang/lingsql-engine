@@ -58,15 +58,48 @@ export interface SchemaTableInfo {
 }
 
 /**
+ * Schema 同步回执定义。
+ *
+ * @author 余炘洋
+ * @date 2026-08-16
+ */
+export interface SchemaSynchronizationReceipt {
+  tenantId: string;
+  tableCount: number;
+  whitelistTableCount: number;
+  whitelistDigest?: string;
+  syncedAt?: string;
+}
+
+/**
+ * 将 Schema 同步回执格式化为可读提示文本。
+ *
+ * @param receipt 同步回执
+ * @return 可读提示
+ */
+export const formatSchemaSyncReceipt = (receipt?: SchemaSynchronizationReceipt | string | null): string => {
+  if (!receipt) {
+    return '元数据同步已完成';
+  }
+  if (typeof receipt === 'string') {
+    return receipt;
+  }
+  const tableCount = receipt.tableCount ?? 0;
+  const whitelistCount = receipt.whitelistTableCount ?? 0;
+  const tenantPart = receipt.tenantId ? `租户 ${receipt.tenantId} ` : '';
+  return `${tenantPart}元数据同步完成：命中 ${tableCount} 张表（白名单 ${whitelistCount} 张）`;
+};
+
+/**
  * 手动同步租户元数据。
  *
  * @param tenantId 租户标识
- * @return 执行结果
+ * @return 同步回执
  * @author 余炘洋
  * @date 2026-01-23
  */
-export const syncTenantSchema = async (tenantId: string): Promise<string> => {
-  return request<string>(`/api/v1/admin/sync-schema/${encodeURIComponent(tenantId)}`, {
+export const syncTenantSchema = async (tenantId: string): Promise<SchemaSynchronizationReceipt> => {
+  return request<SchemaSynchronizationReceipt>(`/api/v1/admin/sync-schema/${encodeURIComponent(tenantId)}`, {
     method: 'POST'
   });
 };
