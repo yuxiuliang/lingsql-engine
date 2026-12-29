@@ -150,6 +150,63 @@ class RoleAdminServiceTest {
         assertEquals(ErrorCode.INVALID_PARAM, ex.getErrorCode());
     }
 
+    @Test
+    void createRoleShouldRejectReservedPlatformRoleCodesInTenantScope() {
+        TestContext ctx = new TestContext();
+
+        RoleCreateRequest superAdminReq = new RoleCreateRequest();
+        superAdminReq.setRoleCode("SUPER_ADMIN");
+        superAdminReq.setRoleName("伪造超管");
+        BizException ex1 = assertThrows(BizException.class,
+                () -> ctx.roleAdminService.createRole(superAdminReq, "TENANT_A", false));
+        assertEquals(ErrorCode.FORBIDDEN, ex1.getErrorCode());
+
+        RoleCreateRequest sysAdminReq = new RoleCreateRequest();
+        sysAdminReq.setRoleCode("sys_admin");
+        sysAdminReq.setRoleName("伪造系统管理员");
+        BizException ex2 = assertThrows(BizException.class,
+                () -> ctx.roleAdminService.createRole(sysAdminReq, "TENANT_A", false));
+        assertEquals(ErrorCode.FORBIDDEN, ex2.getErrorCode());
+
+        // 即便平台超管也不能在指定租户内创建保留角色码
+        superAdminReq.setTenantId("TENANT_A");
+        BizException ex3 = assertThrows(BizException.class,
+                () -> ctx.roleAdminService.createRole(superAdminReq, "SYS", true));
+        assertEquals(ErrorCode.FORBIDDEN, ex3.getErrorCode());
+    }
+
+    @Test
+    void createRoleShouldRejectAllAndCustomDataScopeForTenantAdmin() {
+        TestContext ctx = new TestContext();
+        when(ctx.roleRepository.findByTenantIdAndRoleCode(any(), any())).thenReturn(Optional.empty());
+        when(ctx.roleRepository.save(any(RbacRole.class))).thenAnswer(inv -> {
+            RbacRole role = inv.getArgument(0);
+            role.setId(99L);
+            return role;
+        });
+
+        RoleCreateRequest allReq = new RoleCreateRequest();
+        allReq.setRoleCode("ROLE_ALL");
+        allReq.setRoleName("全量角色");
+        DataScopeRule allScope = new DataScopeRule();
+        allScope.setScopeType(RbacDataScopeType.ALL);
+        allReq.setDataScope(allScope);
+        assertEquals(ErrorCode.FORBIDDEN,
+                assertThrows(BizException.class, () -> ctx.roleAdminService.createRole(allReq, "TENANT_A", false))
+                        .getErrorCode());
+
+        RoleCreateRequest customReq = new RoleCreateRequest();
+        customReq.setRoleCode("ROLE_CUSTOM_SQL");
+        customReq.setRoleName("自定义SQL角色");
+        DataScopeRule customScope = new DataScopeRule();
+        customScope.setScopeType(RbacDataScopeType.CUSTOM);
+        customScope.setScopeRule("1=1 OR 1=1");
+        customReq.setDataScope(customScope);
+        assertEquals(ErrorCode.FORBIDDEN,
+                assertThrows(BizException.class, () -> ctx.roleAdminService.createRole(customReq, "TENANT_A", false))
+                        .getErrorCode());
+    }
+
     private static RbacRoleDataScope buildScope(Long roleId, String scopeType, String scopeColumn, String scopeRule) {
         RbacRoleDataScope entity = new RbacRoleDataScope();
         entity.setRoleId(roleId);

@@ -266,7 +266,7 @@ public class TokenService {
             }
             return Duration.ofMinutes(10);
         }
-        if (session != null && session.getRoles() != null && session.getRoles().contains(SUPER_ADMIN_ROLE)) {
+        if (session != null && session.isPlatformAdmin()) {
             LingSqlProperties.Auth auth = properties.getAuth();
             if (auth != null && auth.getSuperAdminJwtTtl() != null) {
                 return auth.getSuperAdminJwtTtl();

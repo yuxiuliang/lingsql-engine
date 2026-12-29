@@ -356,8 +356,41 @@ class AuthServiceSingleSessionTest {
 
         assertEquals("access_token", response.getToken());
         verify(ctx.tokenService).createToken(argThat(session ->
-                session.getDataScope() != null
+                session.isPlatformAdmin()
+                        && session.getDataScope() != null
                         && RbacDataScopeType.ALL.equals(session.getDataScope().getScopeType())
+        ));
+    }
+
+    @Test
+    void loginShouldNotGrantPlatformAdminForTenantScopedSuperAdminRole() {
+        TestContext ctx = new TestContext(true);
+        RbacUser user = buildActiveUser();
+        when(ctx.userRepository.findByTenantIdAndUsername("TENANT_A", "alice")).thenReturn(Optional.of(user));
+        when(ctx.userRepository.findById(100L)).thenReturn(Optional.of(user));
+        when(ctx.passwordEncoder.matches("pwd", "hashed_pwd")).thenReturn(true);
+        when(ctx.userRoleRepository.findRoleIdsByUserId(100L)).thenReturn(List.of(99L));
+        RbacRole forgedRole = new RbacRole();
+        forgedRole.setId(99L);
+        forgedRole.setTenantId("TENANT_A");
+        forgedRole.setRoleCode("SUPER_ADMIN");
+        when(ctx.roleRepository.findByIdIn(List.of(99L))).thenReturn(List.of(forgedRole));
+        when(ctx.roleDataScopeRepository.findActiveByRoleIds(List.of(99L))).thenReturn(List.of());
+        when(ctx.userDataScopeRepository.findByUserId(100L)).thenReturn(Optional.empty());
+        when(ctx.userOrgMembershipRepository.findByUserIdOrderByIsPrimaryDescIdAsc(100L)).thenReturn(List.of());
+        when(ctx.tokenService.createToken(any())).thenReturn("access_token");
+        when(ctx.tokenService.getExpireSeconds(any())).thenReturn(3600L);
+        when(ctx.refreshTokenService.issueRefreshToken(any(), any())).thenReturn("refresh_token");
+        when(ctx.userRepository.save(any(RbacUser.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(ctx.tenantRepository.findByTenantIdAndIsDeleted(anyString(), anyInt())).thenReturn(Optional.empty());
+
+        ctx.authService.login(buildLoginRequest());
+
+        verify(ctx.tokenService).createToken(argThat(session ->
+                !session.isPlatformAdmin()
+                        && !com.lingsql.rbac.security.SecureTenantResolver.isSysAdmin(session)
+                        && session.getDataScope() != null
+                        && RbacDataScopeType.TENANT.equals(session.getDataScope().getScopeType())
         ));
     }
 

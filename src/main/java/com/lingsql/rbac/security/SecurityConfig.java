@@ -63,7 +63,8 @@ public class SecurityConfig {
             "/memory-admin",
             "/menu",
             "/organization",
-            "/plugin"
+            "/plugin",
+            "/knowledge"
     };
 
     private final TokenAuthenticationFilter tokenAuthenticationFilter;

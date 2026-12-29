@@ -289,6 +289,7 @@ class TenantAdminControllerLifecycleTest {
         session.setUserId(1L);
         session.setTenantId("SYS");
         session.setRoles(roles);
+        session.setPlatformAdmin(roles != null && (roles.contains("SUPER_ADMIN") || roles.contains("SYS_ADMIN")));
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken(session, "token", List.of())
         );

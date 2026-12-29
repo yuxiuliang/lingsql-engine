@@ -13,16 +13,25 @@ import lombok.RequiredArgsConstructor;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.LongValue;
 import net.sf.jsqlparser.expression.StringValue;
-import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
+import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
 import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
+import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
+import net.sf.jsqlparser.expression.operators.relational.InExpression;
+import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.schema.Column;
+import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.Statement;
 import net.sf.jsqlparser.statement.select.AllColumns;
 import net.sf.jsqlparser.statement.select.AllTableColumns;
+import net.sf.jsqlparser.statement.select.FromItem;
+import net.sf.jsqlparser.statement.select.Join;
+import net.sf.jsqlparser.statement.select.ParenthesedFromItem;
+import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
 import net.sf.jsqlparser.statement.select.SelectItem;
+import net.sf.jsqlparser.statement.select.WithItem;
 import net.sf.jsqlparser.util.TablesNamesFinder;
 import net.sf.jsqlparser.util.deparser.ExpressionDeParser;
 import org.springframework.stereotype.Component;
@@ -35,10 +44,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Pattern;
 
 /**
- * SQL 安全校验器，负责白名单与敏感字段验证。
+ * SQL 安全校验器，负责白名单、逻辑租户隔离、数据权限与敏感字段的 AST 级强校验。
  *
  * @author 余炘洋
  * @date 2026-01-22
@@ -56,8 +64,8 @@ public class SqlSecurityChecker {
      * <p>该阶段用于保留原始安全意图：写操作、越权租户条件和白名单访问不能被后续改写掩盖。
      * 缺少租户条件本身不在此处拒绝，由改写器统一补齐后再执行完整校验。</p>
      *
-     * @param sql 候选 SQL
-     * @param config 租户数据源配置
+     * @param sql      候选 SQL
+     * @param config   租户数据源配置
      * @param tenantId 当前租户标识
      * @author 余炘洋
      * @date 2026-08-15
@@ -68,13 +76,8 @@ public class SqlSecurityChecker {
             if (!(statement instanceof Select select)) {
                 throw new BizException(ErrorCode.SECURITY_WRITE_BLOCKED, "安全警告：禁止执行非查询类 SQL 语句！");
             }
-            PlainSelect plainSelect = select.getPlainSelect();
-            if (plainSelect == null) {
-                throw new BizException(ErrorCode.SQL_INVALID, "安全警告：仅支持单条 SELECT 查询");
-            }
-            validateCandidateTenantCondition(config, plainSelect, tenantId);
             validateTables(statement, config);
-            validateColumns(plainSelect, config);
+            validateSelectRecursive(select, config, tenantId, Set.of(), true, true);
         } catch (BizException ex) {
             throw ex;
         } catch (Exception exception) {
@@ -83,7 +86,7 @@ public class SqlSecurityChecker {
     }
 
     /**
-     * 校验 SQL 是否安全。
+     * 校验改写后的 SQL 是否完全满足所有安全不变量。
      *
      * @param sql      SQL 文本
      * @param config   租户配置
@@ -97,21 +100,152 @@ public class SqlSecurityChecker {
             if (!(statement instanceof Select select)) {
                 throw new BizException(ErrorCode.SECURITY_WRITE_BLOCKED, "安全警告：禁止执行非查询类 SQL 语句！");
             }
-
-            PlainSelect plainSelect = select.getPlainSelect();
-            if (plainSelect == null) {
-                throw new BizException(ErrorCode.SQL_INVALID, "安全警告：仅支持单条 SELECT 查询");
-            }
-            validateLimit(plainSelect);
-            validateTenantCondition(config, plainSelect, tenantId);
-            validateSelfDataScopeCondition(plainSelect.getWhere());
-            validateOrgDataScopeCondition(plainSelect.getWhere());
             validateTables(statement, config);
-            validateColumns(plainSelect, config);
+            validateSelectRecursive(select, config, tenantId, Set.of(), true, false);
         } catch (BizException ex) {
             throw ex;
         } catch (Exception e) {
             throw new BizException(ErrorCode.SQL_INVALID, "SQL 解析失败或包含非法指令: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 递归校验 SELECT 节点（含 WITH CTE、派生表与嵌套子查询），对未知/集合操作节点失败关闭。
+     */
+    private void validateSelectRecursive(
+            Select select,
+            TenantDbConfig config,
+            String tenantId,
+            Set<String> outerCteNames,
+            boolean topLevel,
+            boolean candidateStage
+    ) {
+        if (select == null) {
+            throw new BizException(ErrorCode.SQL_INVALID, "安全警告：仅支持单条 SELECT 查询");
+        }
+        Set<String> localCteNames = new HashSet<>(outerCteNames);
+        if (select.getWithItemsList() != null) {
+            for (WithItem<?> withItem : select.getWithItemsList()) {
+                if (withItem == null || !(withItem.getStatement() instanceof ParenthesedSelect cteSelect)) {
+                    throw new BizException(ErrorCode.SQL_INVALID, "安全警告：仅支持单条 SELECT 查询");
+                }
+                validateSelectRecursive(cteSelect, config, tenantId, localCteNames, false, candidateStage);
+                if (withItem.getAlias() != null && StringUtils.hasText(withItem.getAlias().getName())) {
+                    localCteNames.add(stripIdentifier(withItem.getAlias().getName()));
+                }
+            }
+        }
+        if (select instanceof ParenthesedSelect parenthesedSelect) {
+            validateSelectRecursive(parenthesedSelect.getSelect(), config, tenantId, localCteNames, topLevel, candidateStage);
+            return;
+        }
+        if (!(select instanceof PlainSelect plainSelect)) {
+            throw new BizException(ErrorCode.SQL_INVALID, "安全警告：仅支持单条 SELECT 查询");
+        }
+
+        if (topLevel && !candidateStage) {
+            validateLimit(plainSelect);
+        }
+
+        validateNestedSelects(plainSelect, config, tenantId, localCteNames, candidateStage);
+
+        TableRefCollection refCollection = collectTableRefs(plainSelect, localCteNames);
+        if (candidateStage) {
+            validateCandidateTenantCondition(config, plainSelect, tenantId, refCollection);
+        } else {
+            validateTenantCondition(config, plainSelect, tenantId, refCollection);
+            validateSelfDataScopeCondition(plainSelect.getWhere(), refCollection);
+            validateOrgDataScopeCondition(plainSelect.getWhere(), refCollection);
+        }
+        validateColumns(plainSelect, config, tenantId, refCollection);
+    }
+
+    private void validateNestedSelects(
+            PlainSelect plainSelect,
+            TenantDbConfig config,
+            String tenantId,
+            Set<String> cteNames,
+            boolean candidateStage
+    ) {
+        validateFromItem(plainSelect.getFromItem(), config, tenantId, cteNames, candidateStage);
+        if (plainSelect.getJoins() != null) {
+            for (Join join : plainSelect.getJoins()) {
+                validateFromItem(join.getRightItem(), config, tenantId, cteNames, candidateStage);
+                if (join.getOnExpressions() != null) {
+                    for (Expression onExpr : join.getOnExpressions()) {
+                        validateSubqueriesInExpression(onExpr, config, tenantId, cteNames, candidateStage);
+                    }
+                }
+            }
+        }
+        if (plainSelect.getSelectItems() != null) {
+            for (SelectItem<?> item : plainSelect.getSelectItems()) {
+                validateSubqueriesInExpression(item.getExpression(), config, tenantId, cteNames, candidateStage);
+            }
+        }
+        validateSubqueriesInExpression(plainSelect.getWhere(), config, tenantId, cteNames, candidateStage);
+        validateSubqueriesInExpression(plainSelect.getHaving(), config, tenantId, cteNames, candidateStage);
+        if (plainSelect.getGroupBy() != null && plainSelect.getGroupBy().getGroupByExpressionList() != null) {
+            for (Object exprObj : plainSelect.getGroupBy().getGroupByExpressionList()) {
+                if (exprObj instanceof Expression expr) {
+                    validateSubqueriesInExpression(expr, config, tenantId, cteNames, candidateStage);
+                }
+            }
+        }
+        if (plainSelect.getOrderByElements() != null) {
+            plainSelect.getOrderByElements().forEach(element -> {
+                if (element.getExpression() != null) {
+                    validateSubqueriesInExpression(element.getExpression(), config, tenantId, cteNames, candidateStage);
+                }
+            });
+        }
+    }
+
+    private void validateFromItem(
+            FromItem fromItem,
+            TenantDbConfig config,
+            String tenantId,
+            Set<String> cteNames,
+            boolean candidateStage
+    ) {
+        if (fromItem == null || fromItem instanceof Table) {
+            return;
+        }
+        if (fromItem instanceof ParenthesedSelect parenthesedSelect) {
+            validateSelectRecursive(parenthesedSelect, config, tenantId, cteNames, false, candidateStage);
+            return;
+        }
+        if (fromItem instanceof ParenthesedFromItem parenthesedFromItem) {
+            validateFromItem(parenthesedFromItem.getFromItem(), config, tenantId, cteNames, candidateStage);
+            if (parenthesedFromItem.getJoins() != null) {
+                for (Join join : parenthesedFromItem.getJoins()) {
+                    validateFromItem(join.getRightItem(), config, tenantId, cteNames, candidateStage);
+                    if (join.getOnExpressions() != null) {
+                        for (Expression onExpr : join.getOnExpressions()) {
+                            validateSubqueriesInExpression(onExpr, config, tenantId, cteNames, candidateStage);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        throw new BizException(ErrorCode.SQL_INVALID, "安全警告：不支持的查询来源子句");
+    }
+
+    private void validateSubqueriesInExpression(
+            Expression expression,
+            TenantDbConfig config,
+            String tenantId,
+            Set<String> cteNames,
+            boolean candidateStage
+    ) {
+        if (expression == null) {
+            return;
+        }
+        SubqueryCollector collector = new SubqueryCollector();
+        expression.accept(collector);
+        for (Select subSelect : collector.getSubSelects()) {
+            validateSelectRecursive(subSelect, config, tenantId, cteNames, false, candidateStage);
         }
     }
 
@@ -128,7 +262,7 @@ public class SqlSecurityChecker {
         }
         try {
             long limit = Long.parseLong(plainSelect.getLimit().getRowCount().toString());
-            if (limit > properties.getSecurity().getDefaultLimit()) {
+            if (limit < 0 || limit > properties.getSecurity().getDefaultLimit()) {
                 throw new BizException(ErrorCode.SQL_INVALID, "安全警告：LIMIT 超过允许范围");
             }
         } catch (NumberFormatException ex) {
@@ -137,37 +271,48 @@ public class SqlSecurityChecker {
     }
 
     /**
-     * 校验逻辑隔离条件是否存在。
+     * 校验逻辑隔离条件是否作为顶层 AND 合取项严格生效。
      *
-     * @param config 租户配置
-     * @param plainSelect 查询体
-     * @param tenantId 当前租户ID
+     * @param config        租户配置
+     * @param plainSelect   查询体
+     * @param tenantId      当前租户ID
+     * @param refCollection 物理表引用集合
      * @author 余炘洋
      * @date 2026-01-22
      */
-    private void validateTenantCondition(TenantDbConfig config, PlainSelect plainSelect, String tenantId) {
-        if (!config.isLogicalIsolation()) {
+    private void validateTenantCondition(
+            TenantDbConfig config,
+            PlainSelect plainSelect,
+            String tenantId,
+            TableRefCollection refCollection
+    ) {
+        if (config == null || !config.isLogicalIsolation()) {
             return;
         }
         if (!StringUtils.hasText(tenantId)) {
             throw new BizException(ErrorCode.SECURITY_TENANT_SCOPE_BLOCKED, "安全警告：租户上下文缺失");
         }
+        List<TableRef> tableRefs = refCollection.tableRefs();
+        if (tableRefs.isEmpty() && refCollection.hasDerivedOrCteSource()) {
+            return;
+        }
         Expression where = plainSelect == null ? null : plainSelect.getWhere();
         if (where == null) {
             throw new BizException(ErrorCode.SECURITY_TENANT_SCOPE_BLOCKED, "安全警告：逻辑隔离模式缺少 tenant 条件");
         }
-        List<TableRef> tableRefs = collectTableRefs(plainSelect);
         if (tableRefs.isEmpty()) {
             String columnName = config.resolveLogicColumn();
-            if (!containsEqualsCondition(where, columnName, tenantId, null)) {
+            if (!containsTopLevelEqualsCondition(where, columnName, tenantId, null, null, null, true)) {
                 throw new BizException(ErrorCode.SECURITY_TENANT_SCOPE_BLOCKED, "安全警告：逻辑隔离模式 tenant 条件不合法");
             }
             return;
         }
+        boolean allowUnqualified = tableRefs.size() == 1 && !refCollection.hasDerivedOrCteSource();
         for (TableRef ref : tableRefs) {
             String columnName = metadataExtService.resolveIsolationField(tenantId, ref.tableName())
                     .orElse(config.resolveLogicColumn());
-            if (!containsEqualsCondition(where, columnName, tenantId, null, ref.qualifier(), ref.tableName())) {
+            if (!containsTopLevelEqualsCondition(
+                    where, columnName, tenantId, null, ref.qualifier(), ref.tableName(), allowUnqualified)) {
                 throw new BizException(ErrorCode.SECURITY_TENANT_SCOPE_BLOCKED,
                         "安全警告：逻辑隔离模式 tenant 条件不合法，表=" + ref.tableName());
             }
@@ -177,18 +322,20 @@ public class SqlSecurityChecker {
     /**
      * 拒绝候选 SQL 中显式声明的越权租户条件。
      *
-     * @param config 租户数据源配置
-     * @param plainSelect 候选查询
-     * @param tenantId 当前租户标识
+     * @param config        租户数据源配置
+     * @param plainSelect   候选查询
+     * @param tenantId      当前租户标识
+     * @param refCollection 物理表引用集合
      * @author 余炘洋
      * @date 2026-08-15
      */
     private void validateCandidateTenantCondition(
             TenantDbConfig config,
             PlainSelect plainSelect,
-            String tenantId
+            String tenantId,
+            TableRefCollection refCollection
     ) {
-        if (!config.isLogicalIsolation() || plainSelect.getWhere() == null) {
+        if (config == null || !config.isLogicalIsolation() || plainSelect.getWhere() == null) {
             return;
         }
         if (!StringUtils.hasText(tenantId)) {
@@ -196,55 +343,68 @@ public class SqlSecurityChecker {
         }
         ColumnCollector collector = new ColumnCollector();
         plainSelect.getWhere().accept(collector);
-        Set<String> referencedColumns = collector.getColumns();
-        List<TableRef> tableRefs = collectTableRefs(plainSelect);
+        List<TableRef> tableRefs = refCollection.tableRefs();
         if (tableRefs.isEmpty()) {
+            if (refCollection.hasDerivedOrCteSource()) {
+                return;
+            }
             rejectMismatchedCandidateTenantCondition(
                     plainSelect.getWhere(),
-                    referencedColumns,
+                    collector.getColumnRefs(),
                     config.resolveLogicColumn(),
                     tenantId,
                     null,
-                    null
+                    null,
+                    true
             );
             return;
         }
+        boolean allowUnqualified = tableRefs.size() == 1 && !refCollection.hasDerivedOrCteSource();
         for (TableRef ref : tableRefs) {
             String columnName = metadataExtService.resolveIsolationField(tenantId, ref.tableName())
                     .orElse(config.resolveLogicColumn());
-            boolean unqualifiedSingleTableCondition = tableRefs.size() == 1
-                    && !referencedColumns.contains(
-                            (ref.qualifier() + "." + normalizeColumnName(columnName)).toLowerCase(Locale.ROOT)
-                    );
             rejectMismatchedCandidateTenantCondition(
                     plainSelect.getWhere(),
-                    referencedColumns,
+                    collector.getColumnRefs(),
                     columnName,
                     tenantId,
-                    unqualifiedSingleTableCondition ? null : ref.qualifier(),
-                    unqualifiedSingleTableCondition ? null : ref.tableName()
+                    ref.qualifier(),
+                    ref.tableName(),
+                    allowUnqualified
             );
         }
     }
 
     private void rejectMismatchedCandidateTenantCondition(
             Expression where,
-            Set<String> referencedColumns,
+            List<ColumnRef> referencedColumns,
             String columnName,
             String tenantId,
             String qualifier,
-            String tableName
+            String tableName,
+            boolean allowUnqualified
     ) {
         String normalizedColumn = normalizeColumnName(columnName);
-        boolean referencesIsolationColumn = referencedColumns.contains(normalizedColumn)
-                || Pattern.compile(
-                        "(?:\\b\\w+\\.)?" + Pattern.quote(normalizedColumn) + "\\b",
-                        Pattern.CASE_INSENSITIVE
-                ).matcher(where.toString().replace("`", "")).find();
-        if (!StringUtils.hasText(normalizedColumn) || !referencesIsolationColumn) {
+        if (!StringUtils.hasText(normalizedColumn)) {
             return;
         }
-        if (!containsEqualsCondition(where, columnName, tenantId, null, qualifier, tableName)) {
+        String normalizedQualifier = normalizeIdentifier(qualifier);
+        String normalizedTable = normalizeIdentifier(tableName);
+        boolean referencesIsolationColumn = referencedColumns.stream().anyMatch(ref -> {
+            if (!normalizedColumn.equals(ref.column())) {
+                return false;
+            }
+            if (ref.table() == null) {
+                return allowUnqualified || (!StringUtils.hasText(normalizedQualifier) && !StringUtils.hasText(normalizedTable));
+            }
+            return (StringUtils.hasText(normalizedQualifier) && normalizedQualifier.equals(ref.table()))
+                    || (StringUtils.hasText(normalizedTable) && normalizedTable.equals(ref.table()));
+        });
+        if (!referencesIsolationColumn) {
+            return;
+        }
+        if (!containsTopLevelEqualsCondition(
+                where, columnName, tenantId, null, qualifier, tableName, allowUnqualified)) {
             throw new BizException(
                     ErrorCode.SECURITY_TENANT_SCOPE_BLOCKED,
                     "安全警告：候选 SQL 包含越权租户条件"
@@ -253,13 +413,17 @@ public class SqlSecurityChecker {
     }
 
     /**
-     * 校验 SELF 数据权限条件是否包含当前用户。
+     * 校验 SELF 数据权限条件是否作为顶层 AND 合取项包含当前用户。
      *
-     * @param where WHERE 条件
+     * @param where         WHERE 条件
+     * @param refCollection 物理表引用集合
      * @author 余炘洋
      * @date 2026-02-26
      */
-    private void validateSelfDataScopeCondition(Expression where) {
+    private void validateSelfDataScopeCondition(Expression where, TableRefCollection refCollection) {
+        if (refCollection.tableRefs().isEmpty() && refCollection.hasDerivedOrCteSource()) {
+            return;
+        }
         RbacUserSession session = RbacSecurityUtils.currentSession();
         if (session == null || session.getDataScope() == null) {
             return;
@@ -272,19 +436,23 @@ public class SqlSecurityChecker {
             throw new BizException(ErrorCode.SECURITY_VIOLATION, "安全警告：SELF 数据权限缺少用户条件");
         }
         String scopeColumn = StringUtils.hasText(rule.getScopeColumn()) ? rule.getScopeColumn() : "creator_id";
-        if (!containsEqualsCondition(where, scopeColumn, null, session.getUserId())) {
+        if (!containsTopLevelEqualsCondition(where, scopeColumn, null, session.getUserId(), null, null, true)) {
             throw new BizException(ErrorCode.SECURITY_VIOLATION, "安全警告：SELF 数据权限条件不合法");
         }
     }
 
     /**
-     * 校验组织数据权限条件是否存在。
+     * 校验组织/关系数据权限条件是否作为顶层 AND 合取项严格生效（不允许 OR/NOT IN/越权编码）。
      *
-     * @param where WHERE 条件
+     * @param where         WHERE 条件
+     * @param refCollection 物理表引用集合
      * @author 余炘洋
      * @date 2026-04-11
      */
-    private void validateOrgDataScopeCondition(Expression where) {
+    private void validateOrgDataScopeCondition(Expression where, TableRefCollection refCollection) {
+        if (refCollection.tableRefs().isEmpty() && refCollection.hasDerivedOrCteSource()) {
+            return;
+        }
         RbacUserSession session = RbacSecurityUtils.currentSession();
         if (session == null || session.getDataScope() == null) {
             return;
@@ -310,19 +478,11 @@ public class SqlSecurityChecker {
         if (where == null || allowedCodes == null || allowedCodes.isEmpty()) {
             throw new BizException(ErrorCode.SECURITY_VIOLATION, "安全警告：组织数据权限缺少组织条件");
         }
-        if (!containsInCondition(where, scopeColumn, allowedCodes)) {
+        if (!containsTopLevelInCondition(where, scopeColumn, allowedCodes)) {
             throw new BizException(ErrorCode.SECURITY_VIOLATION, "安全警告：组织数据权限条件不合法");
         }
     }
 
-    /**
-     * 解析直属组织编码范围。
-     *
-     * @param session 当前会话
-     * @return 直属组织编码
-     * @author 余炘洋
-     * @date 2026-04-12
-     */
     private List<String> resolveDirectOrgCodes(RbacUserSession session) {
         if (session == null) {
             return List.of();
@@ -333,14 +493,6 @@ public class SqlSecurityChecker {
         return session.getOrgUnitCodes();
     }
 
-    /**
-     * 解析直属组织及下级编码范围。
-     *
-     * @param session 当前会话
-     * @return 直属组织及下级编码
-     * @author 余炘洋
-     * @date 2026-04-12
-     */
     private List<String> resolveDirectOrgSubtreeCodes(RbacUserSession session) {
         if (session == null) {
             return List.of();
@@ -351,16 +503,6 @@ public class SqlSecurityChecker {
         return session.getOrgSubtreeCodes();
     }
 
-    /**
-     * 解析关系型数据权限对应的组织范围。
-     *
-     * @param session       当前会话
-     * @param scopeType     范围类型
-     * @param relationTypes 关系类型列表
-     * @return 组织编码范围
-     * @author 余炘洋
-     * @date 2026-04-12
-     */
     private List<String> resolveRelationScopedOrgCodes(RbacUserSession session, String scopeType, List<String> relationTypes) {
         if (session == null || relationTypes == null || relationTypes.isEmpty()) {
             return List.of();
@@ -389,14 +531,17 @@ public class SqlSecurityChecker {
     }
 
     /**
-     * 校验表白名单。
+     * 校验表白名单（剥离反引号/引号但保留跨库 schema 前缀，防止跨库绕过）。
      *
-     * @param sql    SQL 文本
-     * @param config 租户配置
+     * @param statement 解析后的语句
+     * @param config    租户配置
      * @author 余炘洋
      * @date 2026-01-22
      */
     private void validateTables(Statement statement, TenantDbConfig config) {
+        if (config == null) {
+            return;
+        }
         Set<String> allowed = parseCsv(config.getWhiteListTables());
         if (allowed.isEmpty()) {
             return;
@@ -404,89 +549,171 @@ public class SqlSecurityChecker {
         TablesNamesFinder finder = new TablesNamesFinder();
         Set<String> tables = finder.getTables(statement);
         for (String table : tables) {
-            if (!allowed.contains(table.toLowerCase())) {
+            String normalizedTable = normalizeQualifiedIdentifier(table);
+            if (!allowed.contains(normalizedTable)) {
                 throw new BizException(ErrorCode.SECURITY_ALLOWLIST_BLOCKED, "安全警告：访问未授权表 " + table);
             }
         }
     }
 
     /**
-     * 校验字段白名单与敏感字段。
+     * 校验字段白名单与敏感字段：
+     * SELECT/WHERE/HAVING/JOIN ON 中的列绝不因同名别名豁免；
+     * 仅对 ORDER BY / GROUP BY 中未带表前缀的 SELECT 别名放行。
      *
-     * @param plainSelect 查询体
-     * @param config      租户配置
+     * @param plainSelect   查询体
+     * @param config        租户配置
+     * @param tenantId      租户标识
+     * @param refCollection 物理表引用集合
      * @author 余炘洋
      * @date 2026-01-22
      */
-    private void validateColumns(PlainSelect plainSelect, TenantDbConfig config) {
+    private void validateColumns(
+            PlainSelect plainSelect,
+            TenantDbConfig config,
+            String tenantId,
+            TableRefCollection refCollection
+    ) {
+        if (config == null) {
+            return;
+        }
         Set<String> whiteColumns = parseCsv(config.getWhiteListColumns());
         Set<String> sensitiveColumns = parseCsv(config.getSensitiveColumns());
 
-        // 查询别名不是字段：ORDER BY / GROUP BY 里引用的 销售额、订单数 之类是 SELECT 的别名，
-        // 不能拿去和白名单比对，否则带 ORDER BY 别名的正常查询会被误拦（2026-10-31 实测拦掉 3/10 题）。
         Set<String> aliases = new HashSet<>();
-        for (SelectItem<?> item : plainSelect.getSelectItems()) {
-            if (item.getAlias() != null && StringUtils.hasText(item.getAlias().getName())) {
-                aliases.add(normalizeIdentifier(item.getAlias().getName()));
+        if (plainSelect.getSelectItems() != null) {
+            for (SelectItem<?> item : plainSelect.getSelectItems()) {
+                if (item.getAlias() != null && StringUtils.hasText(item.getAlias().getName())) {
+                    aliases.add(stripIdentifier(item.getAlias().getName()));
+                }
             }
         }
 
-        ColumnCollector collector = new ColumnCollector();
-        for (SelectItem<?> item : plainSelect.getSelectItems()) {
-            Expression expression = item.getExpression();
-            if (expression instanceof AllColumns || expression instanceof AllTableColumns) {
-                if (!sensitiveColumns.isEmpty()) {
-                    throw new BizException(ErrorCode.SECURITY_ALLOWLIST_BLOCKED, "安全警告：禁止使用 * 查询敏感字段");
+        ColumnCollector strictCollector = new ColumnCollector();
+        if (plainSelect.getSelectItems() != null) {
+            for (SelectItem<?> item : plainSelect.getSelectItems()) {
+                Expression expression = item.getExpression();
+                if (expression instanceof AllColumns || expression instanceof AllTableColumns) {
+                    if (!sensitiveColumns.isEmpty()) {
+                        throw new BizException(ErrorCode.SECURITY_ALLOWLIST_BLOCKED, "安全警告：禁止使用 * 查询敏感字段");
+                    }
+                    if (!whiteColumns.isEmpty()) {
+                        throw new BizException(ErrorCode.SECURITY_ALLOWLIST_BLOCKED, "安全警告：字段白名单开启时禁止使用 *");
+                    }
+                    continue;
                 }
-                if (!whiteColumns.isEmpty()) {
-                    throw new BizException(ErrorCode.SECURITY_ALLOWLIST_BLOCKED, "安全警告：字段白名单开启时禁止使用 *");
+                if (expression != null) {
+                    expression.accept(strictCollector);
                 }
-                continue;
-            }
-            if (expression != null) {
-                expression.accept(collector);
             }
         }
-
         if (plainSelect.getWhere() != null) {
-            plainSelect.getWhere().accept(collector);
+            plainSelect.getWhere().accept(strictCollector);
         }
+        if (plainSelect.getHaving() != null) {
+            plainSelect.getHaving().accept(strictCollector);
+        }
+        collectFromItemJoinColumns(plainSelect.getFromItem(), strictCollector);
+        collectJoinColumns(plainSelect.getJoins(), strictCollector);
+
+        ColumnCollector aliasAwareCollector = new ColumnCollector();
         if (plainSelect.getGroupBy() != null && plainSelect.getGroupBy().getGroupByExpressionList() != null) {
             for (Object exprObj : plainSelect.getGroupBy().getGroupByExpressionList()) {
                 if (exprObj instanceof Expression expr) {
-                    expr.accept(collector);
+                    expr.accept(aliasAwareCollector);
                 }
             }
         }
         if (plainSelect.getOrderByElements() != null) {
             plainSelect.getOrderByElements().forEach(element -> {
                 if (element.getExpression() != null) {
-                    element.getExpression().accept(collector);
+                    element.getExpression().accept(aliasAwareCollector);
                 }
             });
         }
 
-        // 隔离字段由改写器注入（LOGICAL 模式下的 tenant_id），不是用户选的字段，
-        // 不参与字段白名单与敏感字段校验；否则任何配了白名单的逻辑隔离租户都会被自己注入的条件拦住。
-        String logicColumn = config.isLogicalIsolation() ? config.resolveLogicColumn() : null;
+        Set<String> isolationColumns = resolveEffectiveIsolationColumns(config, tenantId, refCollection);
+        checkCollectedColumns(strictCollector.getColumnRefs(), whiteColumns, sensitiveColumns, isolationColumns, Set.of());
+        checkCollectedColumns(aliasAwareCollector.getColumnRefs(), whiteColumns, sensitiveColumns, isolationColumns, aliases);
+    }
 
-        for (String column : collector.getColumns()) {
-            String simpleColumn = column.contains(".")
-                    ? column.substring(column.lastIndexOf('.') + 1)
-                    : column;
-            if (StringUtils.hasText(logicColumn) && logicColumn.equalsIgnoreCase(simpleColumn)) {
+    private void collectFromItemJoinColumns(FromItem fromItem, ColumnCollector collector) {
+        if (fromItem instanceof ParenthesedFromItem parenthesedFromItem) {
+            collectFromItemJoinColumns(parenthesedFromItem.getFromItem(), collector);
+            collectJoinColumns(parenthesedFromItem.getJoins(), collector);
+        }
+    }
+
+    private void collectJoinColumns(List<Join> joins, ColumnCollector collector) {
+        if (joins == null) {
+            return;
+        }
+        for (Join join : joins) {
+            collectFromItemJoinColumns(join.getRightItem(), collector);
+            if (join.getOnExpressions() != null) {
+                for (Expression onExpr : join.getOnExpressions()) {
+                    if (onExpr != null) {
+                        onExpr.accept(collector);
+                    }
+                }
+            }
+            if (join.getUsingColumns() != null) {
+                for (Column usingColumn : join.getUsingColumns()) {
+                    if (usingColumn != null) {
+                        usingColumn.accept(collector);
+                    }
+                }
+            }
+        }
+    }
+
+    private Set<String> resolveEffectiveIsolationColumns(
+            TenantDbConfig config,
+            String tenantId,
+            TableRefCollection refCollection
+    ) {
+        Set<String> columns = new HashSet<>();
+        if (config == null || !config.isLogicalIsolation()) {
+            return columns;
+        }
+        String defaultLogic = config.resolveLogicColumn();
+        if (StringUtils.hasText(defaultLogic)) {
+            columns.add(normalizeColumnName(defaultLogic));
+        }
+        if (StringUtils.hasText(tenantId) && refCollection != null) {
+            for (TableRef ref : refCollection.tableRefs()) {
+                metadataExtService.resolveIsolationField(tenantId, ref.tableName())
+                        .filter(StringUtils::hasText)
+                        .map(this::normalizeColumnName)
+                        .ifPresent(columns::add);
+            }
+        }
+        return columns;
+    }
+
+    private void checkCollectedColumns(
+            List<ColumnRef> columnRefs,
+            Set<String> whiteColumns,
+            Set<String> sensitiveColumns,
+            Set<String> isolationColumns,
+            Set<String> exemptUnqualifiedAliases
+    ) {
+        for (ColumnRef ref : columnRefs) {
+            String simpleColumn = ref.column();
+            String qualifiedColumn = ref.qualified();
+            if (isolationColumns.contains(simpleColumn)) {
                 continue;
             }
-            if (aliases.contains(simpleColumn)) {
+            if (ref.table() == null && exemptUnqualifiedAliases.contains(simpleColumn)) {
                 continue;
             }
             if (!whiteColumns.isEmpty()
-                    && !whiteColumns.contains(column)
+                    && !whiteColumns.contains(qualifiedColumn)
                     && !whiteColumns.contains(simpleColumn)) {
-                throw new BizException(ErrorCode.SECURITY_ALLOWLIST_BLOCKED, "安全警告：字段未在白名单内 " + column);
+                throw new BizException(ErrorCode.SECURITY_ALLOWLIST_BLOCKED, "安全警告：字段未在白名单内 " + qualifiedColumn);
             }
-            if (sensitiveColumns.contains(column) || sensitiveColumns.contains(simpleColumn)) {
-                throw new BizException(ErrorCode.SECURITY_ALLOWLIST_BLOCKED, "安全警告：访问敏感字段 " + column);
+            if (sensitiveColumns.contains(qualifiedColumn) || sensitiveColumns.contains(simpleColumn)) {
+                throw new BizException(ErrorCode.SECURITY_ALLOWLIST_BLOCKED, "安全警告：访问敏感字段 " + qualifiedColumn);
             }
         }
     }
@@ -506,48 +733,51 @@ public class SqlSecurityChecker {
         }
         String[] items = text.split(",");
         for (String item : items) {
-            String value = item.trim();
+            String value = normalizeQualifiedIdentifier(item);
             if (!value.isEmpty()) {
-                set.add(value.toLowerCase());
+                set.add(value);
             }
         }
         return set;
     }
 
     /**
-     * 判断 WHERE 条件中是否包含指定字段与目标值的等值条件。
-     *
-     * @param where         WHERE 条件
-     * @param columnName    字段名
-     * @param expectedText  期望字符串值
-     * @param expectedLong  期望数字值
-     * @return 是否匹配
-     * @author 余炘洋
-     * @date 2026-02-26
+     * 提取 WHERE 顶层 AND 合取项（仅穿透 Parenthesis 与 AndExpression，绝不穿透 OR/NOT/子查询）。
      */
-    private boolean containsEqualsCondition(Expression where, String columnName, String expectedText, Long expectedLong) {
-        return containsEqualsCondition(where, columnName, expectedText, expectedLong, null, null);
+    private List<Expression> extractTopLevelConjuncts(Expression where) {
+        List<Expression> conjuncts = new ArrayList<>();
+        collectTopLevelConjuncts(where, conjuncts);
+        return conjuncts;
+    }
+
+    private void collectTopLevelConjuncts(Expression expression, List<Expression> conjuncts) {
+        if (expression == null) {
+            return;
+        }
+        if (expression instanceof ParenthesedExpressionList<?> list && list.size() == 1) {
+            collectTopLevelConjuncts(list.get(0), conjuncts);
+            return;
+        }
+        if (expression instanceof AndExpression andExpression) {
+            collectTopLevelConjuncts(andExpression.getLeftExpression(), conjuncts);
+            collectTopLevelConjuncts(andExpression.getRightExpression(), conjuncts);
+            return;
+        }
+        conjuncts.add(expression);
     }
 
     /**
-     * 判断 WHERE 条件中是否包含指定字段与目标值的等值条件（可选表限定名）。
-     *
-     * @param where             WHERE 条件
-     * @param columnName        字段名
-     * @param expectedText      期望字符串值
-     * @param expectedLong      期望数字值
-     * @param expectedQualifier 期望表别名
-     * @param expectedTableName 期望表名
-     * @return 是否匹配
-     * @author 余炘洋
-     * @date 2026-02-28
+     * 仅基于 AST 顶层 AND 合取项判断是否存在指定字段与目标值的等值条件（无宽松文本兜底）。
      */
-    private boolean containsEqualsCondition(Expression where,
-                                            String columnName,
-                                            String expectedText,
-                                            Long expectedLong,
-                                            String expectedQualifier,
-                                            String expectedTableName) {
+    private boolean containsTopLevelEqualsCondition(
+            Expression where,
+            String columnName,
+            String expectedText,
+            Long expectedLong,
+            String expectedQualifier,
+            String expectedTableName,
+            boolean allowUnqualified
+    ) {
         if (where == null || !StringUtils.hasText(columnName)) {
             return false;
         }
@@ -556,242 +786,287 @@ public class SqlSecurityChecker {
                 expectedText,
                 expectedLong,
                 expectedQualifier,
-                expectedTableName
+                expectedTableName,
+                allowUnqualified
         );
-        where.accept(visitor);
-        if (visitor.isFound()) {
-            return true;
-        }
-        return containsEqualsByText(
-                where.toString(),
-                normalizeColumnName(columnName),
-                expectedText,
-                expectedLong,
-                normalizeIdentifier(expectedQualifier),
-                normalizeIdentifier(expectedTableName)
-        );
-    }
-
-    /**
-     * 文本兜底校验，处理部分表达式节点类型差异。
-     *
-     * @param whereText    WHERE 文本
-     * @param columnName   字段名
-     * @param expectedText 期望字符串值
-     * @param expectedLong 期望数字值
-     * @param expectedQualifier 期望表别名
-     * @param expectedTableName 期望表名
-     * @return 是否匹配
-     * @author 余炘洋
-     * @date 2026-02-26
-     */
-    private boolean containsEqualsByText(String whereText,
-                                         String columnName,
-                                         String expectedText,
-                                         Long expectedLong,
-                                         String expectedQualifier,
-                                         String expectedTableName) {
-        if (!StringUtils.hasText(whereText) || !StringUtils.hasText(columnName)) {
-            return false;
-        }
-        String normalized = whereText.replace("`", "");
-        String columnPattern;
-        if (StringUtils.hasText(expectedQualifier) || StringUtils.hasText(expectedTableName)) {
-            String q1 = StringUtils.hasText(expectedQualifier) ? Pattern.quote(expectedQualifier) : null;
-            String q2 = StringUtils.hasText(expectedTableName) ? Pattern.quote(expectedTableName) : null;
-            if (q1 != null && q2 != null && !q1.equals(q2)) {
-                columnPattern = "(?:(?:" + q1 + ")|(?:" + q2 + "))\\." + Pattern.quote(columnName);
-            } else if (q1 != null) {
-                columnPattern = q1 + "\\." + Pattern.quote(columnName);
-            } else {
-                columnPattern = q2 + "\\." + Pattern.quote(columnName);
+        for (Expression conjunct : extractTopLevelConjuncts(where)) {
+            if (conjunct instanceof EqualsTo) {
+                conjunct.accept(visitor);
+                if (visitor.isFound()) {
+                    return true;
+                }
             }
-        } else {
-            columnPattern = "(?:\\b\\w+\\.)?" + Pattern.quote(columnName);
-        }
-        if (expectedText != null) {
-            String valuePattern = Pattern.quote("'" + expectedText + "'");
-            return Pattern.compile(columnPattern + "\\s*=\\s*" + valuePattern, Pattern.CASE_INSENSITIVE).matcher(normalized).find()
-                    || Pattern.compile(valuePattern + "\\s*=\\s*" + columnPattern, Pattern.CASE_INSENSITIVE).matcher(normalized).find();
-        }
-        if (expectedLong != null) {
-            String valuePattern = "(?:'?)" + Pattern.quote(String.valueOf(expectedLong)) + "(?:'?)";
-            return Pattern.compile(columnPattern + "\\s*=\\s*" + valuePattern, Pattern.CASE_INSENSITIVE).matcher(normalized).find()
-                    || Pattern.compile(valuePattern + "\\s*=\\s*" + columnPattern, Pattern.CASE_INSENSITIVE).matcher(normalized).find();
         }
         return false;
     }
 
     /**
-     * 判断 WHERE 条件中是否包含指定字段的 IN 条件。
-     *
-     * @param where        WHERE 条件
-     * @param columnName   字段名
-     * @param expectedText 期望值列表
-     * @return 是否匹配
-     * @author 余炘洋
-     * @date 2026-04-11
+     * 仅基于 AST 顶层 AND 合取项校验组织数据权限 IN / 等值条件，拒绝 NOT IN、OR 逃逸与任何越权编码。
      */
-    private boolean containsInCondition(Expression where, String columnName, List<String> expectedText) {
-        if (where == null || !StringUtils.hasText(columnName) || expectedText == null || expectedText.isEmpty()) {
+    private boolean containsTopLevelInCondition(Expression where, String columnName, List<String> allowedCodes) {
+        if (where == null || !StringUtils.hasText(columnName) || allowedCodes == null || allowedCodes.isEmpty()) {
             return false;
         }
-        String whereText = where.toString().replace("`", "");
         String normalizedColumn = normalizeColumnName(columnName);
-        String columnPattern = "(?:\\b\\w+\\.)?" + Pattern.quote(normalizedColumn);
-        if (!Pattern.compile(columnPattern + "\\s+IN\\s*\\(", Pattern.CASE_INSENSITIVE).matcher(whereText).find()) {
+        Set<String> allowedUpper = new HashSet<>();
+        for (String code : allowedCodes) {
+            if (StringUtils.hasText(code)) {
+                allowedUpper.add(code.trim().toUpperCase(Locale.ROOT));
+            }
+        }
+        if (allowedUpper.isEmpty()) {
             return false;
         }
-        String normalizedWhere = whereText.toUpperCase();
-        for (String value : expectedText) {
-            if (!StringUtils.hasText(value)) {
-                continue;
+        for (Expression conjunct : extractTopLevelConjuncts(where)) {
+            if (conjunct instanceof InExpression inExpression && matchesTopLevelIn(inExpression, normalizedColumn, allowedUpper)) {
+                return true;
             }
-            String expected = "'" + value.trim().toUpperCase() + "'";
-            if (!normalizedWhere.contains(expected)) {
+            if (conjunct instanceof EqualsTo equalsTo && matchesTopLevelEqualsInAllowed(equalsTo, normalizedColumn, allowedUpper)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean matchesTopLevelIn(InExpression inExpression, String normalizedColumn, Set<String> allowedUpper) {
+        if (inExpression.isNot()) {
+            return false;
+        }
+        Expression left = unwrapSingleParenthesis(inExpression.getLeftExpression());
+        if (!(left instanceof Column column) || !normalizedColumn.equals(normalizeColumnName(column.getColumnName()))) {
+            return false;
+        }
+        Expression right = inExpression.getRightExpression();
+        if (!(right instanceof ExpressionList<?> list) || list.isEmpty()) {
+            return false;
+        }
+        for (Expression item : list) {
+            Expression unwrapped = unwrapSingleParenthesis(item);
+            if (!(unwrapped instanceof StringValue stringValue) || !StringUtils.hasText(stringValue.getValue())) {
+                return false;
+            }
+            if (!allowedUpper.contains(stringValue.getValue().trim().toUpperCase(Locale.ROOT))) {
                 return false;
             }
         }
         return true;
     }
 
-    /**
-     * 标准化字段名，去除表前缀与反引号。
-     *
-     * @param columnName 原始字段名
-     * @return 标准化字段名
-     * @author 余炘洋
-     * @date 2026-02-26
-     */
+    private boolean matchesTopLevelEqualsInAllowed(EqualsTo equalsTo, String normalizedColumn, Set<String> allowedUpper) {
+        return matchesColumnAllowedValue(equalsTo.getLeftExpression(), equalsTo.getRightExpression(), normalizedColumn, allowedUpper)
+                || matchesColumnAllowedValue(equalsTo.getRightExpression(), equalsTo.getLeftExpression(), normalizedColumn, allowedUpper);
+    }
+
+    private boolean matchesColumnAllowedValue(
+            Expression colExpr,
+            Expression valExpr,
+            String normalizedColumn,
+            Set<String> allowedUpper
+    ) {
+        Expression unwrappedCol = unwrapSingleParenthesis(colExpr);
+        Expression unwrappedVal = unwrapSingleParenthesis(valExpr);
+        if (!(unwrappedCol instanceof Column column) || !normalizedColumn.equals(normalizeColumnName(column.getColumnName()))) {
+            return false;
+        }
+        if (!(unwrappedVal instanceof StringValue stringValue) || !StringUtils.hasText(stringValue.getValue())) {
+            return false;
+        }
+        return allowedUpper.contains(stringValue.getValue().trim().toUpperCase(Locale.ROOT));
+    }
+
+    private Expression unwrapSingleParenthesis(Expression expression) {
+        Expression current = expression;
+        while (current instanceof ParenthesedExpressionList<?> list && list.size() == 1) {
+            current = list.get(0);
+        }
+        return current;
+    }
+
     private String normalizeColumnName(String columnName) {
         if (!StringUtils.hasText(columnName)) {
             return "";
         }
-        String normalized = columnName.trim().replace("`", "");
+        String normalized = stripIdentifier(columnName);
         int dotIndex = normalized.lastIndexOf('.');
         if (dotIndex > -1 && dotIndex < normalized.length() - 1) {
             normalized = normalized.substring(dotIndex + 1);
         }
-        return normalized.toLowerCase();
+        return normalized;
     }
 
-    /**
-     * 标准化标识符。
-     *
-     * @param identifier 原始标识符
-     * @return 标准化结果
-     * @author 余炘洋
-     * @date 2026-02-28
-     */
     private String normalizeIdentifier(String identifier) {
         if (!StringUtils.hasText(identifier)) {
             return null;
         }
-        return identifier.trim().replace("`", "").toLowerCase();
+        return stripIdentifier(identifier);
     }
 
-    /**
-     * 收集主表与 JOIN 表引用。
-     *
-     * @param plainSelect 查询体
-     * @return 表引用列表
-     * @author 余炘洋
-     * @date 2026-02-28
-     */
-    private List<TableRef> collectTableRefs(PlainSelect plainSelect) {
+    private static String normalizeQualifiedIdentifier(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return "";
+        }
+        String[] parts = raw.trim().split("\\.");
+        List<String> cleaned = new ArrayList<>(parts.length);
+        for (String part : parts) {
+            String stripped = stripIdentifier(part);
+            if (!stripped.isEmpty()) {
+                cleaned.add(stripped);
+            }
+        }
+        return String.join(".", cleaned);
+    }
+
+    private static String stripIdentifier(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        return raw.replace("`", "").replace("\"", "").replace("[", "").replace("]", "").trim().toLowerCase(Locale.ROOT);
+    }
+
+    private TableRefCollection collectTableRefs(PlainSelect plainSelect, Set<String> cteNames) {
         List<TableRef> refs = new ArrayList<>();
-        collectTableRef(plainSelect == null ? null : plainSelect.getFromItem(), refs);
-        if (plainSelect != null && plainSelect.getJoins() != null) {
-            plainSelect.getJoins().forEach(join -> collectTableRef(join.getRightItem(), refs));
+        boolean[] hasDerivedOrCte = {false};
+        if (plainSelect != null) {
+            collectTableRef(plainSelect.getFromItem(), refs, cteNames, hasDerivedOrCte);
+            if (plainSelect.getJoins() != null) {
+                plainSelect.getJoins().forEach(join ->
+                        collectTableRef(join.getRightItem(), refs, cteNames, hasDerivedOrCte));
+            }
         }
-        return refs;
+        return new TableRefCollection(refs, hasDerivedOrCte[0]);
+    }
+
+    private void collectTableRef(
+            FromItem fromItem,
+            List<TableRef> refs,
+            Set<String> cteNames,
+            boolean[] hasDerivedOrCte
+    ) {
+        if (fromItem == null) {
+            return;
+        }
+        if (fromItem instanceof ParenthesedSelect) {
+            hasDerivedOrCte[0] = true;
+            return;
+        }
+        if (fromItem instanceof ParenthesedFromItem parenthesedFromItem) {
+            collectTableRef(parenthesedFromItem.getFromItem(), refs, cteNames, hasDerivedOrCte);
+            if (parenthesedFromItem.getJoins() != null) {
+                parenthesedFromItem.getJoins().forEach(join ->
+                        collectTableRef(join.getRightItem(), refs, cteNames, hasDerivedOrCte));
+            }
+            return;
+        }
+        if (!(fromItem instanceof Table table)) {
+            return;
+        }
+        String rawTableName = table.getName();
+        if (!StringUtils.hasText(rawTableName)) {
+            return;
+        }
+        String cleanTableName = stripIdentifier(rawTableName);
+        if (table.getSchemaName() == null && cteNames.contains(cleanTableName)) {
+            hasDerivedOrCte[0] = true;
+            return;
+        }
+        String qualifier = table.getAlias() != null && StringUtils.hasText(table.getAlias().getName())
+                ? table.getAlias().getName()
+                : rawTableName;
+        refs.add(new TableRef(cleanTableName, qualifier));
     }
 
     /**
-     * 收集单个表引用。
-     *
-     * @param fromItem FROM/JOIN 项
-     * @param refs     引用列表
-     * @author 余炘洋
-     * @date 2026-02-28
+     * 表达式内子查询收集器（不向下递归子查询自身，交由递归校验器分别校验每层作用域）。
      */
-    private void collectTableRef(net.sf.jsqlparser.statement.select.FromItem fromItem, List<TableRef> refs) {
-        if (!(fromItem instanceof net.sf.jsqlparser.schema.Table table)) {
-            return;
+    private static class SubqueryCollector extends ExpressionDeParser {
+        private final List<Select> subSelects = new ArrayList<>();
+
+        @Override
+        public void visit(ParenthesedSelect select) {
+            if (select != null) {
+                subSelects.add(select);
+            }
         }
-        String tableName = table.getName();
-        if (!StringUtils.hasText(tableName)) {
-            return;
+
+        @Override
+        public <S> StringBuilder visit(ParenthesedSelect select, S context) {
+            if (select != null) {
+                subSelects.add(select);
+            }
+            return getBuilder();
         }
-        String qualifier = table.getAlias() == null ? tableName : table.getAlias().getName();
-        refs.add(new TableRef(tableName, qualifier));
+
+        @Override
+        public void visit(Select select) {
+            if (select != null) {
+                subSelects.add(select);
+            }
+        }
+
+        @Override
+        public <S> StringBuilder visit(Select select, S context) {
+            if (select != null) {
+                subSelects.add(select);
+            }
+            return getBuilder();
+        }
+
+        private List<Select> getSubSelects() {
+            return subSelects;
+        }
     }
 
     /**
-     * 列收集访问器。
+     * 当前查询体列收集访问器（跳过嵌套子查询节点，避免内层列与外层别名互相污染）。
      *
      * @author 余炘洋
      * @date 2026-01-22
      */
     private static class ColumnCollector extends ExpressionDeParser {
-        private final Set<String> columns = new HashSet<>();
+        private final List<ColumnRef> columnRefs = new ArrayList<>();
 
-        /**
-         * 访问列节点，收集字段名。
-         *
-         * @param column 列
-         * @author 余炘洋
-         * @date 2026-01-22
-         */
         @Override
         public void visit(Column column) {
             collect(column);
             super.visit(column);
         }
 
-        /**
-         * 访问列节点（带上下文）——**实际会被调用的是这个重载**。
-         *
-         * <p>2026-10-31 修复：JSqlParser 5.x 的 {@code Column.accept(visitor)} 最终走
-         * {@code visit(Column, S)}，只重写 {@code visit(Column)} 收不到任何字段，
-         * 导致字段白名单与敏感字段拦截形同虚设（只有 {@code SELECT *} 那条分支有效）。</p>
-         *
-         * @param column  列
-         * @param context 上下文
-         * @param <S>     上下文类型
-         * @return 父类返回的构建器
-         * @author 余炘洋
-         * @date 2026-10-31
-         */
         @Override
         public <S> StringBuilder visit(Column column, S context) {
             collect(column);
             return super.visit(column, context);
         }
 
+        @Override
+        public void visit(ParenthesedSelect select) {
+            // 子查询由外层递归校验其独立作用域
+        }
+
+        @Override
+        public <S> StringBuilder visit(ParenthesedSelect select, S context) {
+            return getBuilder();
+        }
+
+        @Override
+        public void visit(Select select) {
+            // 子查询由外层递归校验其独立作用域
+        }
+
+        @Override
+        public <S> StringBuilder visit(Select select, S context) {
+            return getBuilder();
+        }
+
         private void collect(Column column) {
             if (column.getColumnName() != null) {
-                // 去掉反引号/双引号/方括号再比较：JSqlParser 会把 `合计` 连引号一起给出，
-                // 不规范化就会和别名、白名单永远对不上（2026-10-31 实测）。
-                String plain = strip(column.getColumnName());
-                columns.add(plain);
-                if (column.getTable() != null && StringUtils.hasText(column.getTable().getName())) {
-                    columns.add(strip(column.getTable().getName()) + "." + plain);
-                }
+                String plain = stripIdentifier(column.getColumnName());
+                String table = column.getTable() != null && StringUtils.hasText(column.getTable().getName())
+                        ? stripIdentifier(column.getTable().getName())
+                        : null;
+                columnRefs.add(new ColumnRef(table, plain));
             }
         }
 
-        private String strip(String raw) {
-            return raw.replace("`", "").replace("\"", "").replace("[", "").replace("]", "").trim().toLowerCase();
-        }
-
-        /**
-         * 访问表达式列表。
-         *
-         * @param expressionList 表达式列表
-         * @author 余炘洋
-         * @date 2026-01-22
-         */
         @Override
         public void visit(ExpressionList<?> expressionList) {
             for (Expression expression : expressionList) {
@@ -799,20 +1074,13 @@ public class SqlSecurityChecker {
             }
         }
 
-        /**
-         * 获取收集的字段集合。
-         *
-         * @return 字段集合
-         * @author 余炘洋
-         * @date 2026-01-22
-         */
-        public Set<String> getColumns() {
-            return columns;
+        public List<ColumnRef> getColumnRefs() {
+            return columnRefs;
         }
     }
 
     /**
-     * 等值条件检测访问器。
+     * 等值条件 AST 检测访问器（完整适配 JSqlParser 5.x 双参 visit 分发）。
      *
      * @author 余炘洋
      * @date 2026-02-26
@@ -823,54 +1091,50 @@ public class SqlSecurityChecker {
         private final Long expectedLong;
         private final String expectedQualifier;
         private final String expectedTableName;
+        private final boolean allowUnqualified;
         private boolean found = false;
 
-        /**
-         * 构造函数。
-         *
-         * @param columnName   字段名
-         * @param expectedText 期望字符串值
-         * @param expectedLong 期望数字值
-         * @param expectedQualifier 期望表别名
-         * @param expectedTableName 期望表名
-         * @author 余炘洋
-         * @date 2026-02-26
-         */
-        private EqualsConditionVisitor(String columnName,
-                                       String expectedText,
-                                       Long expectedLong,
-                                       String expectedQualifier,
-                                       String expectedTableName) {
+        private EqualsConditionVisitor(
+                String columnName,
+                String expectedText,
+                Long expectedLong,
+                String expectedQualifier,
+                String expectedTableName,
+                boolean allowUnqualified
+        ) {
             this.columnName = normalizeColumnName(columnName);
             this.expectedText = expectedText;
             this.expectedLong = expectedLong;
             this.expectedQualifier = normalizeIdentifier(expectedQualifier);
             this.expectedTableName = normalizeIdentifier(expectedTableName);
+            this.allowUnqualified = allowUnqualified;
         }
 
-        /**
-         * 访问等值表达式。
-         *
-         * @param equalsTo 等值条件
-         * @author 余炘洋
-         * @date 2026-02-26
-         */
         @Override
         public void visit(EqualsTo equalsTo) {
+            checkEquals(equalsTo);
+        }
+
+        @Override
+        public <S> StringBuilder visit(EqualsTo equalsTo, S context) {
+            checkEquals(equalsTo);
+            return getBuilder();
+        }
+
+        private void checkEquals(EqualsTo equalsTo) {
             if (equalsTo == null || found) {
-                super.visit(equalsTo);
                 return;
             }
             if (matches(equalsTo.getLeftExpression(), equalsTo.getRightExpression())
                     || matches(equalsTo.getRightExpression(), equalsTo.getLeftExpression())) {
                 found = true;
-                return;
             }
-            super.visit(equalsTo);
         }
 
         private boolean matches(Expression columnExpr, Expression valueExpr) {
-            if (!(columnExpr instanceof Column column) || column.getColumnName() == null) {
+            Expression unwrappedCol = unwrapSingleParenthesis(columnExpr);
+            Expression unwrappedVal = unwrapSingleParenthesis(valueExpr);
+            if (!(unwrappedCol instanceof Column column) || column.getColumnName() == null) {
                 return false;
             }
             String actualColumn = normalizeColumnName(column.getColumnName());
@@ -881,10 +1145,10 @@ public class SqlSecurityChecker {
                 return false;
             }
             if (expectedText != null) {
-                return matchesTextValue(valueExpr, expectedText);
+                return matchesTextValue(unwrappedVal, expectedText);
             }
             if (expectedLong != null) {
-                return matchesLongValue(valueExpr, expectedLong);
+                return matchesLongValue(unwrappedVal, expectedLong);
             }
             return false;
         }
@@ -899,7 +1163,7 @@ public class SqlSecurityChecker {
             if (valueExpr instanceof LongValue longValue) {
                 return expected.equals(String.valueOf(longValue.getValue()));
             }
-            return expected.equals(stripValue(valueExpr.toString()));
+            return false;
         }
 
         private boolean matchesTable(Column column) {
@@ -908,7 +1172,7 @@ public class SqlSecurityChecker {
             }
             String actualTable = column.getTable() == null ? null : normalizeIdentifier(column.getTable().getName());
             if (!StringUtils.hasText(actualTable)) {
-                return false;
+                return allowUnqualified;
             }
             if (StringUtils.hasText(expectedQualifier) && expectedQualifier.equals(actualTable)) {
                 return true;
@@ -930,45 +1194,23 @@ public class SqlSecurityChecker {
                     return false;
                 }
             }
-            try {
-                return Long.parseLong(stripValue(valueExpr.toString())) == expected.longValue();
-            } catch (NumberFormatException ex) {
-                return false;
-            }
+            return false;
         }
 
-        private String stripValue(String raw) {
-            if (raw == null) {
-                return "";
-            }
-            String value = raw.trim();
-            if (value.startsWith("'") && value.endsWith("'") && value.length() >= 2) {
-                return value.substring(1, value.length() - 1);
-            }
-            return value;
-        }
-
-        /**
-         * 是否命中字段。
-         *
-         * @return 是否命中
-         * @author 余炘洋
-         * @date 2026-02-26
-         */
         private boolean isFound() {
             return found;
         }
     }
 
-    /**
-     * 表引用。
-     *
-     * @param tableName 表名
-     * @param qualifier SQL 中可见限定名（别名优先）
-     * @author 余炘洋
-     * @date 2026-02-28
-     */
+    private record ColumnRef(String table, String column) {
+        private String qualified() {
+            return table == null ? column : (table + "." + column);
+        }
+    }
+
     private record TableRef(String tableName, String qualifier) {
     }
 
+    private record TableRefCollection(List<TableRef> tableRefs, boolean hasDerivedOrCteSource) {
+    }
 }

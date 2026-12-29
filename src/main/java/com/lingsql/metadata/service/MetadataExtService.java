@@ -1,6 +1,8 @@
 package com.lingsql.metadata.service;
 
 import com.lingsql.billing.invocation.PhysicalBillingException;
+import com.lingsql.common.exception.BizException;
+import com.lingsql.common.exception.ErrorCode;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
 import com.lingsql.llm.IModelGateway;
@@ -27,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * 元数据扩展服务。
@@ -41,6 +44,7 @@ public class MetadataExtService {
 
     private static final String MODEL_CALLER_TYPE = "ADMIN";
     private static final String MODEL_STAGE = "METADATA_SEMANTIC";
+    private static final Pattern IDENTIFIER_PATTERN = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,63}");
 
     private final MetadataExtRepository metadataExtRepository;
     private final IModelGateway modelGateway;
@@ -155,16 +159,33 @@ public class MetadataExtService {
      * @date 2026-01-23
      */
     public void updateIsolationField(String tenantId, String tableName, String columnName, boolean isolated) {
+        if (!StringUtils.hasText(tenantId)) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "租户ID不能为空");
+        }
+        String normalizedTenantId = tenantId.trim();
+        String normalizedTable = normalizeIdentifier(tableName);
+        if (!StringUtils.hasText(normalizedTable) || !IDENTIFIER_PATTERN.matcher(normalizedTable).matches()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "表名格式非法");
+        }
+        String normalizedColumn = null;
+        if (isolated) {
+            normalizedColumn = normalizeIdentifier(columnName);
+            if (!StringUtils.hasText(normalizedColumn) || !IDENTIFIER_PATTERN.matcher(normalizedColumn).matches()) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "隔离字段名格式非法");
+            }
+        }
+        final String targetColumn = normalizedColumn;
         authorizationSessionLifecycle.publish(
-                AuthorizationChange.tenant(tenantId, AuthorizationChangeKind.DATA_BOUNDARY),
+                AuthorizationChange.tenant(normalizedTenantId, AuthorizationChangeKind.DATA_BOUNDARY),
                 () -> {
-                    List<MetadataExt> extList = metadataExtRepository.findByTenantIdAndTableName(tenantId, tableName);
+                    List<MetadataExt> extList = metadataExtRepository.findByTenantIdAndTableName(normalizedTenantId, normalizedTable);
                     for (MetadataExt ext : extList) {
                         ext.setIsIsolatedField(0);
                     }
-                    if (isolated && StringUtils.hasText(columnName)) {
-                        MetadataExt target = metadataExtRepository.findByTenantIdAndTableNameAndColumnName(tenantId, tableName, columnName)
-                                .orElseGet(() -> createExt(tenantId, tableName, columnName));
+                    if (isolated && StringUtils.hasText(targetColumn)) {
+                        MetadataExt target = metadataExtRepository
+                                .findByTenantIdAndTableNameAndColumnName(normalizedTenantId, normalizedTable, targetColumn)
+                                .orElseGet(() -> createExt(normalizedTenantId, normalizedTable, targetColumn));
                         target.setIsIsolatedField(1);
                         target.setUpdateTime(LocalDateTime.now());
                         if (!extList.contains(target)) {
@@ -187,11 +208,23 @@ public class MetadataExtService {
      * @date 2026-01-23
      */
     public Optional<String> resolveIsolationField(String tenantId, String tableName) {
-        return metadataExtRepository.findByTenantIdAndTableName(tenantId, tableName)
+        String normalizedTable = normalizeIdentifier(tableName);
+        if (!StringUtils.hasText(tenantId) || !StringUtils.hasText(normalizedTable)) {
+            return Optional.empty();
+        }
+        return metadataExtRepository.findByTenantIdAndTableName(tenantId.trim(), normalizedTable)
                 .stream()
                 .filter(ext -> ext.getIsIsolatedField() != null && ext.getIsIsolatedField() == 1)
                 .map(MetadataExt::getColumnName)
+                .filter(col -> StringUtils.hasText(col) && IDENTIFIER_PATTERN.matcher(col.trim()).matches())
                 .findFirst();
+    }
+
+    private String normalizeIdentifier(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return null;
+        }
+        return raw.trim().replace("`", "").replace("\"", "");
     }
 
     /**

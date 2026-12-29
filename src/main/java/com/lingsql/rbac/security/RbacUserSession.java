@@ -67,6 +67,14 @@ public class RbacUserSession implements Serializable {
     private String nickname;
 
     /**
+     * 是否平台级系统管理员（仅当绑定的活跃全局角色满足 tenantId == null 且角色码为平台保留角色时置为 true）。
+     *
+     * @author 余炘洋
+     * @date 2026-12-29
+     */
+    private boolean platformAdmin;
+
+    /**
      * 是否体验账号。
      *
      * @author 余炘洋

@@ -35,6 +35,7 @@ import com.lingsql.rbac.repository.RbacUserRepository;
 import com.lingsql.rbac.repository.RbacUserRoleRepository;
 import com.lingsql.rbac.repository.RbacTenantPermissionRepository;
 import com.lingsql.rbac.security.RbacUserSession;
+import com.lingsql.rbac.security.SecureTenantResolver;
 import com.lingsql.rbac.security.SessionPurpose;
 import com.lingsql.tenant.repository.TenantRepository;
 import com.lingsql.config.LingSqlProperties;
@@ -387,6 +388,7 @@ public class AuthService {
      */
     private RbacUserSession buildSession(
             RbacUser user,
+            boolean platformAdmin,
             List<String> roles,
             List<String> permissions,
             DataScopeRule dataScope,
@@ -395,6 +397,7 @@ public class AuthService {
         RbacUserSession session = new RbacUserSession();
         session.setPurpose(SessionPurpose.FULL_ACCESS);
         session.setCredentialVersion(resolveCredentialVersion(user));
+        session.setPlatformAdmin(platformAdmin);
         session.setUserId(user.getId());
         session.setTenantId(user.getTenantId());
         session.setUsername(user.getUsername());
@@ -427,6 +430,7 @@ public class AuthService {
         RbacUserSession session = new RbacUserSession();
         session.setPurpose(SessionPurpose.PASSWORD_CHANGE_ONLY);
         session.setCredentialVersion(resolveCredentialVersion(user));
+        session.setPlatformAdmin(false);
         session.setAuthorizationStamp(authorizationSessionLifecycle.capture(user.getId(), user.getTenantId()));
         session.setUserId(user.getId());
         session.setTenantId(user.getTenantId());
@@ -445,6 +449,18 @@ public class AuthService {
 
     private long resolveCredentialVersion(RbacUser user) {
         return user == null ? 1L : resolveCredentialVersion(user.getCredentialVersion());
+    }
+
+    private boolean isGlobalPlatformAdminRole(RbacRole role) {
+        return role != null
+                && !StringUtils.hasText(role.getTenantId())
+                && SecureTenantResolver.isReservedPlatformRoleCode(role.getRoleCode());
+    }
+
+    private boolean isGlobalSuperAdminRole(RbacRole role) {
+        return role != null
+                && !StringUtils.hasText(role.getTenantId())
+                && SUPER_ADMIN_ROLE.equalsIgnoreCase(role.getRoleCode());
     }
 
     private long resolveCredentialVersion(Long credentialVersion) {
@@ -473,7 +489,8 @@ public class AuthService {
                 .map(RbacRole::getRoleCode)
                 .toList();
 
-        boolean superAdmin = roleCodes.contains(SUPER_ADMIN_ROLE);
+        boolean platformAdmin = activeRoles.stream().anyMatch(this::isGlobalPlatformAdminRole);
+        boolean superAdmin = activeRoles.stream().anyMatch(this::isGlobalSuperAdminRole);
         List<String> permCodes = resolvePermissions(authoritativeUser.getTenantId(), activeRoleIds, superAdmin);
         DataScopeRule dataScope = resolveDataScope(authoritativeUser.getId(), activeRoleIds);
         List<String> menuWhitelist = new ArrayList<>();
@@ -485,7 +502,7 @@ public class AuthService {
         if (superAdmin) {
             dataScope = toRule(RbacDataScopeType.ALL, null, null);
         }
-        RbacUserSession session = buildSession(authoritativeUser, roleCodes, permCodes, dataScope, menuWhitelist);
+        RbacUserSession session = buildSession(authoritativeUser, platformAdmin, roleCodes, permCodes, dataScope, menuWhitelist);
         AuthorizationStamp after = authorizationSessionLifecycle.capture(
                 authoritativeUser.getId(),
                 authoritativeUser.getTenantId()

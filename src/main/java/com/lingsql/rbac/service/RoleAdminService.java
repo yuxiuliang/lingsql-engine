@@ -19,6 +19,7 @@ import com.lingsql.rbac.repository.RbacPermissionRepository;
 import com.lingsql.rbac.repository.RbacRoleDataScopeRepository;
 import com.lingsql.rbac.repository.RbacRolePermissionRepository;
 import com.lingsql.rbac.repository.RbacRoleRepository;
+import com.lingsql.rbac.security.SecureTenantResolver;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -94,6 +95,9 @@ public class RoleAdminService {
             throw new BizException(ErrorCode.INVALID_PARAM, "角色编码不能为空");
         }
         String resolvedTenantId = resolveTenantId(request.getTenantId(), tenantId, sysAdmin);
+        if (SecureTenantResolver.isReservedPlatformRoleCode(roleCode) && (!sysAdmin || resolvedTenantId != null)) {
+            throw new BizException(ErrorCode.FORBIDDEN, "禁止在租户范围内创建平台保留角色编码");
+        }
         boolean exists = resolvedTenantId == null
                 ? roleRepository.findByTenantIdIsNullAndRoleCode(roleCode).isPresent()
                 : roleRepository.findByTenantIdAndRoleCode(resolvedTenantId, roleCode).isPresent();
@@ -112,7 +116,7 @@ public class RoleAdminService {
             applyRolePermissions(role, request.getPermIds(), sysAdmin, resolvedTenantId);
         }
         if (request.getDataScope() != null) {
-            applyRoleDataScope(role, request.getDataScope());
+            applyRoleDataScope(role, request.getDataScope(), sysAdmin);
         }
         List<Long> permIds = rolePermissionRepository.findPermIdsByRoleIds(List.of(role.getId()));
         return toView(role, permIds, resolveRoleDataScope(role.getId()));
@@ -170,7 +174,7 @@ public class RoleAdminService {
             applyRolePermissions(role, request.getPermIds(), sysAdmin, role.getTenantId());
         }
         if (request != null && request.getDataScope() != null) {
-            applyRoleDataScope(role, request.getDataScope());
+            applyRoleDataScope(role, request.getDataScope(), sysAdmin);
         }
         List<Long> permIds = rolePermissionRepository.findPermIdsByRoleIds(List.of(role.getId()));
         return toView(role, permIds, resolveRoleDataScope(role.getId()));
@@ -308,12 +312,12 @@ public class RoleAdminService {
      * @author 余炘洋
      * @date 2026-04-11
      */
-    private void applyRoleDataScope(RbacRole role, DataScopeRule rule) {
+    private void applyRoleDataScope(RbacRole role, DataScopeRule rule, boolean sysAdmin) {
         if (role == null || role.getId() == null) {
             return;
         }
         roleDataScopeRepository.deleteByRoleId(role.getId());
-        DataScopeRule normalizedRule = normalizeDataScope(rule, role.getTenantId());
+        DataScopeRule normalizedRule = normalizeDataScope(rule, role.getTenantId(), sysAdmin);
         if (RbacDataScopeType.TENANT.equals(normalizedRule.getScopeType())) {
             return;
         }
@@ -426,7 +430,7 @@ public class RoleAdminService {
      * @author 余炘洋
      * @date 2026-04-11
      */
-    private DataScopeRule normalizeDataScope(DataScopeRule rule, String tenantId) {
+    private DataScopeRule normalizeDataScope(DataScopeRule rule, String tenantId, boolean sysAdmin) {
         if (rule == null || !StringUtils.hasText(rule.getScopeType())) {
             return createDefaultDataScope();
         }
@@ -440,6 +444,9 @@ public class RoleAdminService {
                 && !RbacDataScopeType.RELATION_SUBTREE.equals(scopeType)
                 && !RbacDataScopeType.CUSTOM.equals(scopeType)) {
             throw new BizException(ErrorCode.INVALID_PARAM, "数据权限范围不支持");
+        }
+        if (!sysAdmin && (RbacDataScopeType.ALL.equals(scopeType) || RbacDataScopeType.CUSTOM.equals(scopeType))) {
+            throw new BizException(ErrorCode.FORBIDDEN, "仅平台超级管理员允许配置 ALL 或 CUSTOM 数据权限");
         }
         DataScopeRule normalized = new DataScopeRule();
         normalized.setScopeType(scopeType);

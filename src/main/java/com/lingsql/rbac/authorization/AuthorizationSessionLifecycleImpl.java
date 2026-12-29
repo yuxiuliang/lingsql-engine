@@ -4,7 +4,9 @@ import com.lingsql.rbac.entity.RbacUser;
 import com.lingsql.rbac.repository.RbacUserRepository;
 import com.lingsql.rbac.repository.RbacUserRoleRepository;
 import com.lingsql.tenant.entity.TenantInfo;
+import com.lingsql.tenant.model.TenantLifecycleSnapshot;
 import com.lingsql.tenant.repository.TenantRepository;
+import com.lingsql.tenant.service.TenantLifecycleService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -17,7 +19,6 @@ import org.springframework.util.StringUtils;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
@@ -44,6 +45,7 @@ class AuthorizationSessionLifecycleImpl implements IAuthorizationSessionLifecycl
     private final RbacUserRepository userRepository;
     private final RbacUserRoleRepository userRoleRepository;
     private final TenantRepository tenantRepository;
+    private final TenantLifecycleService tenantLifecycleService;
     private final IAuthorizationSessionAccelerator sessionAccelerator;
 
     @Override
@@ -112,8 +114,9 @@ class AuthorizationSessionLifecycleImpl implements IAuthorizationSessionLifecycl
         if (tenant.getStatus() == null || tenant.getStatus() != ACTIVE_STATUS) {
             throw new AuthorizationStateUnavailableException("授权租户状态不可用");
         }
-        if (tenant.getExpireTime() != null && !tenant.getExpireTime().isAfter(LocalDateTime.now())) {
-            throw new AuthorizationStateUnavailableException("授权租户已过期");
+        TenantLifecycleSnapshot lifecycle = tenantLifecycleService.evaluate(tenant);
+        if (!lifecycle.accessAllowed()) {
+            throw new AuthorizationStateUnavailableException("授权租户已过期并超过宽限期");
         }
     }
 

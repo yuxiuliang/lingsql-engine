@@ -10,6 +10,7 @@ import com.lingsql.datasource.model.TenantDbConfig;
 import com.lingsql.datasource.repository.TenantDbConfigRepository;
 import com.lingsql.rbac.repository.RbacPermissionRepository;
 import com.lingsql.rbac.repository.RbacUserRepository;
+import com.lingsql.schema.SchemaWhitelistReceiptFactory;
 import com.lingsql.tenant.entity.TenantInfo;
 import com.lingsql.tenant.model.TenantLifecycleSnapshot;
 import com.lingsql.tenant.readiness.model.TenantFirstQuestionReadinessView;
@@ -58,6 +59,7 @@ public class TenantFirstQuestionReadiness {
     private final BillingPlanRepository billingPlanRepository;
     private final TenantDbConfigRepository dataSourceRepository;
     private final TenantModelRouteRepository modelRouteRepository;
+    private final SchemaWhitelistReceiptFactory schemaWhitelistReceiptFactory;
     private final LingSqlProperties properties;
 
     /**
@@ -172,6 +174,11 @@ public class TenantFirstQuestionReadiness {
                 || config.get().getSchemaTableCount() < config.get().getSchemaWhitelistTableCount()
                 || !StringUtils.hasText(config.get().getSchemaWhitelistDigest())) {
             return failed("DATASOURCE_SCHEMA_READY", "数据源与 Schema", "数据源 Schema 尚未同步或已被标记为待刷新");
+        }
+        String expectedDigest = schemaWhitelistReceiptFactory.computeWhitelistDigest(config.get().getWhiteListTables());
+        if (!StringUtils.hasText(expectedDigest)
+                || !expectedDigest.equalsIgnoreCase(config.get().getSchemaWhitelistDigest().trim())) {
+            return failed("DATASOURCE_SCHEMA_READY", "数据源与 Schema", "表白名单与已同步 Schema 摘要不一致，请重新同步 Schema");
         }
         return passed("DATASOURCE_SCHEMA_READY", "数据源与 Schema");
     }

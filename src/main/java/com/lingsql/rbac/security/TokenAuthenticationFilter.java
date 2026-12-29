@@ -53,45 +53,51 @@ public class TokenAuthenticationFilter extends OncePerRequestFilter {
             filterChain.doFilter(request, response);
             return;
         }
-        if (SecurityContextHolder.getContext().getAuthentication() == null) {
-            String token = resolveToken(request);
-            if (StringUtils.hasText(token)) {
-                TokenService.TokenParseResult parseResult = tokenService.parseSession(token);
-                if (parseResult.status() == TokenService.TokenStatus.EXPIRED) {
-                    request.setAttribute(RbacSecurityConstants.TOKEN_EXPIRED_ATTRIBUTE, Boolean.TRUE);
-                }
-                if (parseResult.status() == TokenService.TokenStatus.REVOKED) {
-                    request.setAttribute(RbacSecurityConstants.TOKEN_REVOKED_ATTRIBUTE, Boolean.TRUE);
-                }
-                RbacUserSession session = parseResult.session();
-                if (session != null && !credentialSessionValidator.isValid(session)) {
-                    tokenService.revokeToken(token);
-                    request.setAttribute(RbacSecurityConstants.TOKEN_REVOKED_ATTRIBUTE, Boolean.TRUE);
-                    session = null;
-                }
-                if (session != null) {
-                    if (session.getUserId() == null) {
-                        response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-                        return;
+        try {
+            if (SecurityContextHolder.getContext().getAuthentication() == null) {
+                String token = resolveToken(request);
+                if (StringUtils.hasText(token)) {
+                    TokenService.TokenParseResult parseResult = tokenService.parseSession(token);
+                    if (parseResult.status() == TokenService.TokenStatus.EXPIRED) {
+                        request.setAttribute(RbacSecurityConstants.TOKEN_EXPIRED_ATTRIBUTE, Boolean.TRUE);
                     }
-                    List<SimpleGrantedAuthority> authorities = session.getPermissions().stream()
-                            .filter(StringUtils::hasText)
-                            .map(SimpleGrantedAuthority::new)
-                            .toList();
-                    UsernamePasswordAuthenticationToken authenticationToken =
-                            new UsernamePasswordAuthenticationToken(session, token, authorities);
-                    SecurityContextHolder.getContext().setAuthentication(authenticationToken);
-                    TenantContext.setSessionInfo(new SessionInfo(session.getTenantId(), session.getUserId()));
-                    if (StringUtils.hasText(session.getTenantId())) {
-                        MDC.put(MDC_TENANT_ID, session.getTenantId());
+                    if (parseResult.status() == TokenService.TokenStatus.REVOKED) {
+                        request.setAttribute(RbacSecurityConstants.TOKEN_REVOKED_ATTRIBUTE, Boolean.TRUE);
                     }
-                    if (session.getUserId() != null) {
-                        MDC.put(MDC_USER_ID, String.valueOf(session.getUserId()));
+                    RbacUserSession session = parseResult.session();
+                    if (session != null && !credentialSessionValidator.isValid(session)) {
+                        tokenService.revokeToken(token);
+                        request.setAttribute(RbacSecurityConstants.TOKEN_REVOKED_ATTRIBUTE, Boolean.TRUE);
+                        session = null;
+                    }
+                    if (session != null) {
+                        if (session.getUserId() == null) {
+                            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+                            return;
+                        }
+                        List<SimpleGrantedAuthority> authorities = session.getPermissions().stream()
+                                .filter(StringUtils::hasText)
+                                .map(SimpleGrantedAuthority::new)
+                                .toList();
+                        UsernamePasswordAuthenticationToken authenticationToken =
+                                new UsernamePasswordAuthenticationToken(session, token, authorities);
+                        SecurityContextHolder.getContext().setAuthentication(authenticationToken);
+                        TenantContext.setSessionInfo(new SessionInfo(session.getTenantId(), session.getUserId()));
+                        if (StringUtils.hasText(session.getTenantId())) {
+                            MDC.put(MDC_TENANT_ID, session.getTenantId());
+                        }
+                        if (session.getUserId() != null) {
+                            MDC.put(MDC_USER_ID, String.valueOf(session.getUserId()));
+                        }
                     }
                 }
             }
+            filterChain.doFilter(request, response);
+        } finally {
+            TenantContext.clear();
+            MDC.remove(MDC_TENANT_ID);
+            MDC.remove(MDC_USER_ID);
         }
-        filterChain.doFilter(request, response);
     }
 
     /**

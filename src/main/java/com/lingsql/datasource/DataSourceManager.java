@@ -24,6 +24,9 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * 多租户数据源管理器，负责懒加载 Hikari 连接池。
  *
+ * <p>建连操作放在租户级细粒度锁内（移出 {@link ConcurrentHashMap#compute} 桶锁），避免慢连接阻塞其他租户；
+ * 过期连接池在存在在途 SQL 任务时不得强行关闭，建池前二次复核 JDBC URL 与驱动安全策略。</p>
+ *
  * @author 余炘洋
  * @date 2026-01-22
  */
@@ -35,14 +38,17 @@ public class DataSourceManager {
     private final TenantDbConfigRepository repository;
     private final LingSqlProperties properties;
     private final SqlTaskTracker sqlTaskTracker;
+    private final TenantJdbcUrlValidator jdbcUrlValidator;
 
     /**
      * 缓存租户 ID 与对应的 HikariDataSource。
-     *
-     * @author 余炘洋
-     * @date 2026-01-22
      */
     private final Map<String, CachedDataSource> dataSourceMap = new ConcurrentHashMap<>();
+
+    /**
+     * 租户级初始化锁，将网络建连移出 ConcurrentHashMap 桶锁。
+     */
+    private final Map<String, Object> tenantInitLocks = new ConcurrentHashMap<>();
 
     /**
      * 获取指定租户的数据源，如果不存在则动态创建。
@@ -56,34 +62,52 @@ public class DataSourceManager {
         if (!StringUtils.hasText(tenantId)) {
             throw new BizException(ErrorCode.INVALID_PARAM, "租户ID不能为空");
         }
+        String key = tenantId.trim();
         long now = System.currentTimeMillis();
-        CachedDataSource cached = dataSourceMap.compute(tenantId, (key, existing) -> {
-            if (existing != null && !isExpired(existing, now)) {
-                existing.touch(now);
-                return existing;
+        CachedDataSource existing = dataSourceMap.get(key);
+        if (existing != null && !isExpired(existing, now)) {
+            existing.touch(now);
+            return existing.getDataSource();
+        }
+
+        Object lock = tenantInitLocks.computeIfAbsent(key, ignored -> new Object());
+        CachedDataSource resolved;
+        CachedDataSource toClose = null;
+        synchronized (lock) {
+            long lockedNow = System.currentTimeMillis();
+            CachedDataSource current = dataSourceMap.get(key);
+            if (current != null && !isExpired(current, lockedNow)) {
+                current.touch(lockedNow);
+                return current.getDataSource();
             }
-            if (existing != null) {
-                closeDataSource(existing);
+            if (current != null && sqlTaskTracker.hasRunning(key)) {
+                // 存在在途 SQL 查询时绝不强关连接池，延长访问时间等待空闲后再回收。
+                current.touch(lockedNow);
+                return current.getDataSource();
             }
             DataSource created = createTenantDataSource(key);
-            return new CachedDataSource(key, created, now);
-        });
-        enforceCapacity(now);
-        return cached.getDataSource();
+            resolved = new CachedDataSource(key, created, lockedNow);
+            dataSourceMap.put(key, resolved);
+            toClose = current;
+        }
+        if (toClose != null) {
+            closeDataSource(toClose);
+        }
+        enforceCapacity(System.currentTimeMillis(), key);
+        return resolved.getDataSource();
     }
 
     /**
-     * 创建租户数据源。
+     * 创建租户数据源（建池前二次复核 JDBC URL 与驱动类白名单）。
      *
      * @param tenantId 租户标识
      * @return 数据源
      * @author 余炘洋
      * @date 2026-01-22
      */
-    private DataSource createTenantDataSource(String tenantId) {
+    protected DataSource createTenantDataSource(String tenantId) {
         log.info("开始为租户 [{}] 动态初始化连接池...", tenantId);
 
-        // 从配置库中读取连接信息
         TenantDbConfig config = repository.findByTenantId(tenantId)
                 .orElseThrow(TenantDbConfigErrors::missingConfig);
 
@@ -91,14 +115,15 @@ public class DataSourceManager {
             throw new BizException(ErrorCode.FORBIDDEN, "租户配置已禁用");
         }
 
-        // 配置 HikariCP
+        jdbcUrlValidator.validate(config.getJdbcUrl());
+        String driverClass = jdbcUrlValidator.resolveDriverClass(config.getDriverClass());
+
         HikariConfig hikariConfig = new HikariConfig();
         hikariConfig.setJdbcUrl(config.getJdbcUrl());
         hikariConfig.setUsername(config.getUsername());
         hikariConfig.setPassword(config.getPassword());
-        hikariConfig.setDriverClassName(config.getDriverClass());
+        hikariConfig.setDriverClassName(driverClass);
 
-        // 性能优化参数
         hikariConfig.setPoolName("HikariPool-" + tenantId);
         hikariConfig.setMaximumPoolSize(properties.getHikari().getMaximumPoolSize());
         hikariConfig.setMinimumIdle(properties.getHikari().getMinimumIdle());
@@ -120,7 +145,8 @@ public class DataSourceManager {
         if (!StringUtils.hasText(tenantId)) {
             return;
         }
-        CachedDataSource cached = dataSourceMap.remove(tenantId.trim());
+        String key = tenantId.trim();
+        CachedDataSource cached = dataSourceMap.remove(key);
         if (cached != null) {
             closeDataSource(cached);
         }
@@ -138,37 +164,17 @@ public class DataSourceManager {
             closeDataSource(cached);
         }
         dataSourceMap.clear();
+        tenantInitLocks.clear();
     }
 
-    /**
-     * 当前活跃租户连接池数量。
-     *
-     * @return 活跃连接池数量
-     * @author 余炘洋
-     * @date 2026-02-27
-     */
     public int activeTenantPoolCount() {
         return dataSourceMap.size();
     }
 
-    /**
-     * 租户连接池配置上限。
-     *
-     * @return 最大连接池数量
-     * @author 余炘洋
-     * @date 2026-02-27
-     */
     public int maxTenantPoolSize() {
         return resolveMaxTenantPools();
     }
 
-    /**
-     * 连接池使用率（活跃池数/上限）。
-     *
-     * @return 使用率，范围 [0, 1]
-     * @author 余炘洋
-     * @date 2026-02-27
-     */
     public double tenantPoolUtilization() {
         int max = resolveMaxTenantPools();
         if (max <= 0) {
@@ -202,7 +208,7 @@ public class DataSourceManager {
         }
     }
 
-    private void enforceCapacity(long now) {
+    private void enforceCapacity(long now, String protectedTenantId) {
         int maxPools = resolveMaxTenantPools();
         if (maxPools <= 0) {
             return;
@@ -216,7 +222,7 @@ public class DataSourceManager {
             if (dataSourceMap.size() <= maxPools) {
                 return;
             }
-            if (sqlTaskTracker.hasRunning(entry.getKey())) {
+            if (entry.getKey().equals(protectedTenantId) || sqlTaskTracker.hasRunning(entry.getKey())) {
                 continue;
             }
             if (dataSourceMap.remove(entry.getKey(), entry.getValue())) {
@@ -257,6 +263,12 @@ public class DataSourceManager {
         DataSource ds = cached == null ? null : cached.getDataSource();
         if (ds instanceof HikariDataSource hds) {
             hds.close();
+        } else if (ds instanceof AutoCloseable closeable) {
+            try {
+                closeable.close();
+            } catch (Exception ex) {
+                log.warn("关闭租户数据源失败: tenantId={}", cached.tenantId, ex);
+            }
         }
     }
 

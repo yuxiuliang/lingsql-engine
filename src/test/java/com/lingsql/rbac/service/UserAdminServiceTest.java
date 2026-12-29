@@ -303,4 +303,32 @@ class UserAdminServiceTest {
         inOrder.verify(ctx.userRoleRepository).deleteByUserId(201L);
         inOrder.verify(ctx.userRoleRepository).saveAll(any());
     }
+
+    @Test
+    void updateUserShouldRejectAllOrCustomDataScopeForTenantAdmin() {
+        TestContext ctx = new TestContext();
+
+        RbacUser existing = new RbacUser();
+        existing.setId(202L);
+        existing.setTenantId("TENANT_A");
+        existing.setStatus(1);
+        when(ctx.userRepository.findById(202L)).thenReturn(Optional.of(existing));
+
+        UserUpdateRequest allReq = new UserUpdateRequest();
+        DataScopeRule allScope = new DataScopeRule();
+        allScope.setScopeType(RbacDataScopeType.ALL);
+        allReq.setDataScope(allScope);
+        assertEquals(ErrorCode.FORBIDDEN,
+                assertThrows(BizException.class, () -> ctx.userAdminService.updateUser(202L, allReq, "TENANT_A", false))
+                        .getErrorCode());
+
+        UserUpdateRequest customReq = new UserUpdateRequest();
+        DataScopeRule customScope = new DataScopeRule();
+        customScope.setScopeType(RbacDataScopeType.CUSTOM);
+        customScope.setScopeRule("1=1");
+        customReq.setDataScope(customScope);
+        assertEquals(ErrorCode.FORBIDDEN,
+                assertThrows(BizException.class, () -> ctx.userAdminService.updateUser(202L, customReq, "TENANT_A", false))
+                        .getErrorCode());
+    }
 }

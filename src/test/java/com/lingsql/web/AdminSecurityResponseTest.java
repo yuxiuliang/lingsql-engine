@@ -56,6 +56,7 @@ class AdminSecurityResponseTest {
         session.setUserId(1L);
         session.setTenantId("SYS");
         session.setRoles(List.of("SYS_ADMIN"));
+        session.setPlatformAdmin(true);
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken(session, "token", List.of())
         );

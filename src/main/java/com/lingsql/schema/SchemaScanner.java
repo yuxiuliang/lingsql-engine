@@ -15,6 +15,7 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -26,7 +27,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 元数据扫描器，负责读取数据库表结构并补全描述。
+ * 元数据扫描器，负责短连接读取数据库表结构并在连接关闭后补全描述。
  *
  * @author 余炘洋
  * @date 2026-01-22
@@ -44,41 +45,43 @@ public class SchemaScanner {
     private final IModelGateway modelGateway;
 
     /**
-     * 扫描指定数据源中的表结构。
+     * 扫描指定数据源中的表结构：先用短连接读取全部表、列、主键元数据并立刻归还连接，
+     * 再在连接外按表批量调用模型补全缺失注释。
      *
-     * @param tenantId  租户标识
+     * @param tenantId   租户标识
      * @param dataSource 租户数据源
-     * @param whiteList 白名单表名（逗号分隔）
+     * @param whiteList  白名单表名（逗号分隔）
      * @return 表结构列表
      * @author 余炘洋
      * @date 2026-01-22
      */
     public List<TableInfo> scanSchema(String tenantId, DataSource dataSource, String whiteList) {
-        List<TableInfo> tableInfos = new ArrayList<>();
         Set<String> whiteTables = parseCsv(whiteList);
-        String workflowRequestId = UUID.randomUUID().toString();
-        AtomicInteger logicalCallSequence = new AtomicInteger();
+        List<TableInfo> tableInfos = readRawMetadata(tenantId, dataSource, whiteTables);
+        enrichAllComments(tenantId, tableInfos);
+        return tableInfos;
+    }
+
+    /**
+     * 仅使用短连接读取数据库物理元数据，不在持有连接期间调用外部模型或缓存。
+     */
+    private List<TableInfo> readRawMetadata(String tenantId, DataSource dataSource, Set<String> whiteTables) {
+        List<TableInfo> tableInfos = new ArrayList<>();
         try (Connection conn = dataSource.getConnection()) {
             DatabaseMetaData metaData = conn.getMetaData();
             String catalog = conn.getCatalog();
-            // 本次同步是否已放弃模型注释（首个失败后置位，避免逐字段重复失败）
-            boolean[] skipModelComment = {false};
 
             try (ResultSet tables = metaData.getTables(catalog, null, null, new String[]{"TABLE"})) {
                 while (tables.next()) {
                     String tableName = tables.getString("TABLE_NAME");
-                    if (!whiteTables.isEmpty() && !whiteTables.contains(tableName.toLowerCase())) {
+                    if (!whiteTables.isEmpty() && !whiteTables.contains(tableName.toLowerCase(Locale.ROOT))) {
                         continue;
                     }
 
                     TableInfo tableInfo = new TableInfo();
                     tableInfo.setSchemaName(catalog);
                     tableInfo.setTableName(tableName);
-
-                    String tableComment = tables.getString("REMARKS");
-                    tableInfo.setTableComment(resolveComment(tenantId, workflowRequestId, logicalCallSequence,
-                            "table", tableName, tableComment,
-                            "请为数据库表 " + tableName + " 生成一句简短中文业务说明", skipModelComment));
+                    tableInfo.setTableComment(tables.getString("REMARKS"));
 
                     Map<String, Boolean> primaryKeys = loadPrimaryKeys(metaData, catalog, tableName);
 
@@ -90,41 +93,96 @@ public class SchemaScanner {
                             col.setColumnName(columnName);
                             col.setDataType(cols.getString("TYPE_NAME"));
                             col.setColumnComment(cols.getString("REMARKS"));
-                            col.setPrimaryKey(primaryKeys.getOrDefault(columnName.toLowerCase(), false));
+                            col.setPrimaryKey(primaryKeys.getOrDefault(columnName.toLowerCase(Locale.ROOT), false));
                             columns.add(col);
                         }
                     }
-                    // 一张表的字段注释合并成一次模型调用（原先逐字段各调一次，200 张表即 1600 次）
-                    enrichColumnComments(tenantId, workflowRequestId, logicalCallSequence,
-                            tableName, columns, skipModelComment);
                     tableInfo.setColumns(columns);
                     tableInfos.add(tableInfo);
                 }
             }
-        } catch (Exception e) {
-            log.error("元数据扫描失败: tenantId={}", tenantId, e);
-            throw new BizException(ErrorCode.SYSTEM_ERROR, "元数据扫描失败，请稍后重试", e);
+            return tableInfos;
+        } catch (BizException ex) {
+            throw ex;
+        } catch (SQLException ex) {
+            log.error("元数据扫描数据库异常: tenantId={}, sqlState={}, errorCode={}",
+                    tenantId, ex.getSQLState(), ex.getErrorCode(), ex);
+            throw classifySqlException(ex);
+        } catch (Exception ex) {
+            log.error("元数据扫描失败: tenantId={}", tenantId, ex);
+            throw new BizException(ErrorCode.SYSTEM_ERROR, "元数据扫描失败，请稍后重试", ex);
         }
-        return tableInfos;
     }
 
     /**
-     * 加载主键字段集合。
-     *
-     * @param metaData 元数据对象
-     * @param catalog  catalog 名称
-     * @param tableName 表名
-     * @return 主键映射
-     * @author 余炘洋
-     * @date 2026-01-22
+     * 在数据库连接关闭后补齐表与字段的中文业务描述；透传物理计费异常不吞没。
      */
+    private void enrichAllComments(String tenantId, List<TableInfo> tableInfos) {
+        if (tableInfos == null || tableInfos.isEmpty()) {
+            return;
+        }
+        String workflowRequestId = UUID.randomUUID().toString();
+        AtomicInteger logicalCallSequence = new AtomicInteger();
+        // 本次同步是否已放弃模型注释（首个非计费失败后置位，避免逐表重复失败）
+        boolean[] skipModelComment = {false};
+
+        for (TableInfo tableInfo : tableInfos) {
+            String tableName = tableInfo.getTableName();
+            tableInfo.setTableComment(resolveComment(
+                    tenantId,
+                    workflowRequestId,
+                    logicalCallSequence,
+                    "table",
+                    tableName,
+                    tableInfo.getTableComment(),
+                    "请为数据库表 " + tableName + " 生成一句简短中文业务说明",
+                    skipModelComment
+            ));
+            if (tableInfo.getColumns() != null && !tableInfo.getColumns().isEmpty()) {
+                enrichColumnComments(
+                        tenantId,
+                        workflowRequestId,
+                        logicalCallSequence,
+                        tableName,
+                        tableInfo.getColumns(),
+                        skipModelComment
+                );
+            }
+        }
+    }
+
+    /**
+     * 按 SQLState 与 MySQL 错误码返回脱敏、可诊断的业务提示，不暴露底层 JDBC 异常明文。
+     */
+    static BizException classifySqlException(SQLException ex) {
+        String sqlState = ex == null ? null : ex.getSQLState();
+        int errorCode = ex == null ? 0 : ex.getErrorCode();
+        if ("28000".equals(sqlState) || errorCode == 1045) {
+            return new BizException(ErrorCode.CONFIG_INVALID, "元数据扫描失败：数据库账号认证失败，请核对只读用户名与密码", ex);
+        }
+        if (errorCode == 1049) {
+            return new BizException(ErrorCode.CONFIG_INVALID, "元数据扫描失败：目标数据库不存在，请核对 JDBC 连接地址中的库名", ex);
+        }
+        if ("42000".equals(sqlState) || errorCode == 1044 || errorCode == 1142) {
+            return new BizException(ErrorCode.CONFIG_INVALID, "元数据扫描失败：数据库账号缺少读取表结构权限，请检查只读授权", ex);
+        }
+        if (sqlState != null && sqlState.startsWith("08")) {
+            return new BizException(ErrorCode.CONFIG_INVALID, "元数据扫描失败：无法连接目标数据库，请检查网络、主机端口与白名单配置", ex);
+        }
+        if ("HYT00".equals(sqlState) || "HYT01".equals(sqlState)) {
+            return new BizException(ErrorCode.CONFIG_INVALID, "元数据扫描失败：数据库连接或查询超时，请检查数据库负载与网络延迟", ex);
+        }
+        String stateSuffix = StringUtils.hasText(sqlState) ? "（SQLState=" + sqlState.trim() + "）" : "";
+        return new BizException(ErrorCode.CONFIG_INVALID, "元数据扫描失败：读取数据库元数据异常" + stateSuffix + "，请检查数据源配置", ex);
+    }
+
     private Map<String, Boolean> loadPrimaryKeys(DatabaseMetaData metaData, String catalog, String tableName) {
         Map<String, Boolean> primaryKeys = new HashMap<>();
         try (ResultSet pk = metaData.getPrimaryKeys(catalog, null, tableName)) {
             while (pk.next()) {
                 String columnName = pk.getString("COLUMN_NAME");
                 if (StringUtils.hasText(columnName)) {
-                    primaryKeys.put(columnName.toLowerCase(), true);
+                    primaryKeys.put(columnName.toLowerCase(Locale.ROOT), true);
                 }
             }
         } catch (Exception e) {
@@ -133,22 +191,6 @@ public class SchemaScanner {
         return primaryKeys;
     }
 
-    /**
-     * 批量补齐一张表的字段注释。
-     *
-     * <p>一次模型调用覆盖整表字段：提示模型按「字段名=中文描述」逐行输出。
-     * 失败时整表降级为「无描述」并置位跳过标志，不再逐字段重试。
-     * 已有注释或命中缓存的字段不进入本次调用。</p>
-     *
-     * @param tenantId            租户
-     * @param workflowRequestId   工作流请求标识
-     * @param logicalCallSequence 逻辑调用序号
-     * @param tableName           表名
-     * @param columns             该表字段（就地写入注释）
-     * @param skipModelComment    本次同步是否已放弃模型注释
-     * @author 余炘洋
-     * @date 2026-10-26
-     */
     private void enrichColumnComments(String tenantId, String workflowRequestId, AtomicInteger logicalCallSequence,
                                       String tableName, List<TableInfo.ColumnInfo> columns, boolean[] skipModelComment) {
         List<TableInfo.ColumnInfo> pending = new ArrayList<>();
@@ -156,14 +198,20 @@ public class SchemaScanner {
             if (StringUtils.hasText(col.getColumnComment())) {
                 continue;
             }
-            String cached = cacheService.getCachedComment(tenantId + ":column:" + tableName + ":" + col.getColumnName());
+            String cached = safeGetCachedComment(tenantId + ":column:" + tableName + ":" + col.getColumnName());
             if (StringUtils.hasText(cached)) {
                 col.setColumnComment(cached);
             } else {
                 pending.add(col);
             }
         }
-        if (pending.isEmpty() || skipModelComment[0]) {
+        if (pending.isEmpty()) {
+            return;
+        }
+        if (skipModelComment[0]) {
+            for (TableInfo.ColumnInfo col : pending) {
+                col.setColumnComment("无描述");
+            }
             return;
         }
         StringBuilder prompt = new StringBuilder("为数据库表 ")
@@ -189,7 +237,7 @@ public class SchemaScanner {
                 String resolved = StringUtils.hasText(comment) ? comment : "无描述";
                 col.setColumnComment(resolved);
                 if (StringUtils.hasText(comment)) {
-                    cacheService.cacheComment(tenantId + ":column:" + tableName + ":" + col.getColumnName(), resolved);
+                    safeCacheComment(tenantId + ":column:" + tableName + ":" + col.getColumnName(), resolved);
                 }
             }
         } catch (PhysicalBillingException e) {
@@ -221,20 +269,6 @@ public class SchemaScanner {
         return parsed;
     }
 
-    /**
-     * 解析并补全注释。
-     *
-     * @param tenantId   租户标识
-     * @param workflowRequestId 扫描请求标识
-     * @param logicalCallSequence 逻辑调用序列
-     * @param type       类型（table/column）
-     * @param name       名称
-     * @param rawComment 原始注释
-     * @param prompt     LLM 提示词
-     * @return 注释文本
-     * @author 余炘洋
-     * @date 2026-01-22
-     */
     private String resolveComment(
             String tenantId,
             String workflowRequestId,
@@ -249,13 +283,10 @@ public class SchemaScanner {
             return rawComment;
         }
         String cacheKey = tenantId + ":" + type + ":" + name;
-        String cached = cacheService.getCachedComment(cacheKey);
+        String cached = safeGetCachedComment(cacheKey);
         if (StringUtils.hasText(cached)) {
             return cached;
         }
-        // 注释生成是尽力而为的增强项：开户时模型授权往往尚未生效，
-        // 若逐字段都试一次，200 张表 × 8 字段就是 1600 次无效调用加 1600 条堆栈。
-        // 同一请求内首次失败后直接放弃，只留一条警告。
         if (skipModelComment[0]) {
             return "无描述";
         }
@@ -271,12 +302,11 @@ public class SchemaScanner {
                     prompt
             )).content();
             String comment = StringUtils.hasText(generated) ? generated.trim() : "无描述";
-            cacheService.cacheComment(cacheKey, comment);
+            safeCacheComment(cacheKey, comment);
             return comment;
         } catch (PhysicalBillingException e) {
             throw e;
         } catch (Exception e) {
-            // 一旦失败就放弃本次同步的模型注释，避免逐字段重试把日志淹没
             skipModelComment[0] = true;
             log.warn("生成注释失败，本次同步剩余字段跳过模型注释: tenantId={}, firstFailure={}, reason={}",
                     tenantId, name, e.getMessage());
@@ -284,14 +314,23 @@ public class SchemaScanner {
         }
     }
 
-    /**
-     * 解析逗号分隔字符串为集合。
-     *
-     * @param text 原始文本
-     * @return 集合
-     * @author 余炘洋
-     * @date 2026-01-22
-     */
+    private String safeGetCachedComment(String cacheKey) {
+        try {
+            return cacheService.getCachedComment(cacheKey);
+        } catch (RuntimeException ex) {
+            log.warn("读取注释缓存失败，已降级忽略: key={}, reason={}", cacheKey, ex.getMessage());
+            return null;
+        }
+    }
+
+    private void safeCacheComment(String cacheKey, String comment) {
+        try {
+            cacheService.cacheComment(cacheKey, comment);
+        } catch (RuntimeException ex) {
+            log.warn("写入注释缓存失败，已降级忽略: key={}, reason={}", cacheKey, ex.getMessage());
+        }
+    }
+
     private Set<String> parseCsv(String text) {
         Set<String> set = new HashSet<>();
         if (!StringUtils.hasText(text)) {
@@ -301,7 +340,7 @@ public class SchemaScanner {
         for (String item : items) {
             String value = item.trim();
             if (!value.isEmpty()) {
-                set.add(value.toLowerCase());
+                set.add(value.toLowerCase(Locale.ROOT));
             }
         }
         return set;

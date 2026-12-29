@@ -54,7 +54,7 @@ public final class SecureTenantResolver {
     }
 
     /**
-     * 判断是否为系统管理员角色。
+     * 判断是否为平台级系统管理员（仅认会话中的 platformAdmin 权威标记，防止租户自建同名角色提权）。
      *
      * @param session 登录会话
      * @return 是否系统管理员
@@ -62,11 +62,19 @@ public final class SecureTenantResolver {
      * @date 2026-01-23
      */
     public static boolean isSysAdmin(RbacUserSession session) {
-        if (session == null || session.getRoles() == null) {
+        return session != null && session.isPlatformAdmin();
+    }
+
+    /**
+     * 判断角色编码是否属于平台级保留角色编码（仅允许全局角色 tenantId == null 使用）。
+     *
+     * @param roleCode 角色编码
+     * @return 是否为平台保留角色编码
+     */
+    public static boolean isReservedPlatformRoleCode(String roleCode) {
+        if (!StringUtils.hasText(roleCode)) {
             return false;
         }
-        return session.getRoles().stream()
-                .filter(StringUtils::hasText)
-                .anyMatch(role -> SYS_ADMIN_ROLES.contains(role.trim().toUpperCase()));
+        return SYS_ADMIN_ROLES.contains(roleCode.trim().toUpperCase());
     }
 }

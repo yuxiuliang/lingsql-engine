@@ -1,5 +1,8 @@
 package com.lingsql.web;
 
+import com.lingsql.audit.service.AuditOperationExecutor;
+import com.lingsql.common.exception.BizException;
+import com.lingsql.common.exception.ErrorCode;
 import com.lingsql.common.result.ApiResponse;
 import com.lingsql.metadata.model.AiSuggestRequest;
 import com.lingsql.metadata.model.AiSuggestResponse;
@@ -7,9 +10,13 @@ import com.lingsql.metadata.model.IsolationUpdateRequest;
 import com.lingsql.metadata.model.MetadataTableView;
 import com.lingsql.metadata.model.MetadataUpdateRequest;
 import com.lingsql.metadata.service.MetadataExtService;
+import com.lingsql.rbac.security.RbacSecurityUtils;
+import com.lingsql.rbac.security.SecureTenantResolver;
 import com.lingsql.schema.MetadataCacheService;
 import com.lingsql.schema.model.TableInfo;
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -34,6 +41,7 @@ public class MetadataController extends BaseController {
 
     private final MetadataCacheService metadataCacheService;
     private final MetadataExtService metadataExtService;
+    private final AuditOperationExecutor auditOperationExecutor;
 
     /**
      * 获取缓存 Schema 列表。
@@ -99,20 +107,33 @@ public class MetadataController extends BaseController {
     }
 
     /**
-     * 更新隔离字段。
+     * 更新隔离字段（仅平台超级管理员允许操作，并纳入审计）。
      *
      * @param request 请求体
+     * @param http    HTTP 请求
      * @return 更新结果
      * @author 余炘洋
      * @date 2026-01-23
      */
     @PutMapping("/isolated")
     @PreAuthorize("hasAuthority('ADMIN:METADATA:WRITE')")
-    public ApiResponse<String> updateIsolation(@RequestBody IsolationUpdateRequest request) {
+    public ApiResponse<String> updateIsolation(@RequestBody IsolationUpdateRequest request, HttpServletRequest http) {
+        if (!SecureTenantResolver.isSysAdmin(RbacSecurityUtils.currentSession())) {
+            throw new AccessDeniedException("仅平台超级管理员允许修改表级隔离字段");
+        }
+        if (request == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "请求不能为空");
+        }
         String resolvedTenantId = resolveTenantId(request.getTenantId());
-        metadataExtService.updateIsolationField(resolvedTenantId, request.getTableName(), request.getColumnName(),
-                request.isIsolated());
-        return ApiResponse.success("已更新");
+        return auditOperationExecutor.executeVoid(
+                "METADATA_ISOLATION_UPDATE",
+                "METADATA_ISOLATION",
+                request,
+                http,
+                () -> metadataExtService.updateIsolationField(resolvedTenantId, request.getTableName(),
+                        request.getColumnName(), request.isIsolated()),
+                "已更新"
+        );
     }
 
     /**

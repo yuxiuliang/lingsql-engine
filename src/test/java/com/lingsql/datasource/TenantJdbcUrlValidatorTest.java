@@ -75,7 +75,44 @@ class TenantJdbcUrlValidatorTest {
         assertThrows(BizException.class,
                 () -> validator.validate("jdbc:mysql://db:3306/sales?statementInterceptors=com.example.Evil"));
         assertThrows(BizException.class,
+                () -> validator.validate("jdbc:mysql://db:3306/sales?queryInterceptors=com.example.Evil"));
+        assertThrows(BizException.class,
+                () -> validator.validate("jdbc:mysql://db:3306/sales?exceptionInterceptors=com.example.Evil"));
+        assertThrows(BizException.class,
+                () -> validator.validate("jdbc:mysql://db:3306/sales?logger=com.example.Evil"));
+        assertThrows(BizException.class,
+                () -> validator.validate("jdbc:mysql://db:3306/sales?detectCustomCollations=true"));
+        assertThrows(BizException.class,
+                () -> validator.validate("jdbc:mysql://db:3306/sales?socksProxyHost=169.254.169.254"));
+        assertThrows(BizException.class,
+                () -> validator.validate("jdbc:mysql://db:3306/sales?dnsSrv=true"));
+        assertThrows(BizException.class,
                 () -> validator.validate("jdbc:mysql://db:3306/sales?serverRSAPublicKeyFile=/etc/passwd"));
+    }
+
+    @Test
+    void validateShouldRejectNonStandardIntegerOctalHexIpAndMetadataHost() {
+        TenantJdbcUrlValidator validator = createValidator(List.of());
+
+        // 2852039166 = 169.254.169.254
+        assertThrows(BizException.class, () -> validator.validate("jdbc:mysql://2852039166:3306/sales"));
+        assertThrows(BizException.class, () -> validator.validate("jdbc:mysql://0xa9fea9fe:3306/sales"));
+        assertThrows(BizException.class, () -> validator.validate("jdbc:mysql://0251.0376.0251.0376:3306/sales"));
+        assertThrows(BizException.class, () -> validator.validate("jdbc:mysql://169.254.43518:3306/sales"));
+        assertThrows(BizException.class, () -> validator.validate("jdbc:mysql://metadata.google.internal:3306/sales"));
+
+        // 域名解析落地到链路本地元数据地址时必须拦截
+        LingSqlProperties properties = new LingSqlProperties();
+        TenantJdbcUrlValidator resolvingValidator = new TenantJdbcUrlValidator(properties) {
+            @Override
+            protected java.net.InetAddress[] resolveAllAddresses(String hostname) throws java.net.UnknownHostException {
+                if ("evil-metadata.example.com".equals(hostname)) {
+                    return new java.net.InetAddress[]{java.net.InetAddress.getByName("169.254.169.254")};
+                }
+                throw new java.net.UnknownHostException(hostname);
+            }
+        };
+        assertThrows(BizException.class, () -> resolvingValidator.validate("jdbc:mysql://evil-metadata.example.com:3306/sales"));
     }
 
     @Test

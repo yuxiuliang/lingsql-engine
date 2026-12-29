@@ -173,7 +173,7 @@ public class UserAdminService {
         applyUserRoles(user, request.getRoleIds(), sysAdmin);
         applyUserOrgMembership(user, request.getOrgUnitIds(), request.getPrimaryOrgUnitId());
         if (request.getDataScope() != null) {
-            applyUserDataScope(user, request.getDataScope());
+            applyUserDataScope(user, request.getDataScope(), sysAdmin);
         }
         return toView(user);
     }
@@ -243,7 +243,7 @@ public class UserAdminService {
             applyUserOrgMembership(user, targetOrgUnitIds, request.getPrimaryOrgUnitId());
         }
         if (request != null && request.getDataScope() != null) {
-            applyUserDataScope(user, request.getDataScope());
+            applyUserDataScope(user, request.getDataScope(), sysAdmin);
         }
         return toView(user);
     }
@@ -410,7 +410,7 @@ public class UserAdminService {
      * @author 余炘洋
      * @date 2026-04-11
      */
-    private void applyUserDataScope(RbacUser user, DataScopeRule rule) {
+    private void applyUserDataScope(RbacUser user, DataScopeRule rule, boolean sysAdmin) {
         if (user == null || user.getId() == null) {
             return;
         }
@@ -419,7 +419,7 @@ public class UserAdminService {
                 || INHERIT_SCOPE.equalsIgnoreCase(rule.getScopeType())) {
             return;
         }
-        DataScopeRule normalizedRule = normalizeDataScope(rule, user.getTenantId());
+        DataScopeRule normalizedRule = normalizeDataScope(rule, user.getTenantId(), sysAdmin);
         validateUserDataScope(user, normalizedRule);
         LocalDateTime now = LocalDateTime.now();
         RbacUserDataScope entity = new RbacUserDataScope();
@@ -660,7 +660,7 @@ public class UserAdminService {
         if (userScope != null
                 && StringUtils.hasText(userScope.getScopeType())
                 && !INHERIT_SCOPE.equalsIgnoreCase(userScope.getScopeType())) {
-            return new EffectiveDataScope(normalizeDataScope(userScope, null), EFFECTIVE_SOURCE_USER);
+            return new EffectiveDataScope(normalizeDataScope(userScope, null, true), EFFECTIVE_SOURCE_USER);
         }
         if (CollectionUtils.isEmpty(roleIds)) {
             return new EffectiveDataScope(createTenantDataScope(), EFFECTIVE_SOURCE_DEFAULT);
@@ -786,7 +786,7 @@ public class UserAdminService {
      * @author 余炘洋
      * @date 2026-04-11
      */
-    private DataScopeRule normalizeDataScope(DataScopeRule rule, String tenantId) {
+    private DataScopeRule normalizeDataScope(DataScopeRule rule, String tenantId, boolean sysAdmin) {
         if (rule == null || !StringUtils.hasText(rule.getScopeType())) {
             return createInheritedDataScope();
         }
@@ -800,6 +800,9 @@ public class UserAdminService {
                 && !RbacDataScopeType.RELATION_SUBTREE.equals(scopeType)
                 && !RbacDataScopeType.CUSTOM.equals(scopeType)) {
             throw new BizException(ErrorCode.INVALID_PARAM, "数据权限范围不支持");
+        }
+        if (!sysAdmin && (RbacDataScopeType.ALL.equals(scopeType) || RbacDataScopeType.CUSTOM.equals(scopeType))) {
+            throw new BizException(ErrorCode.FORBIDDEN, "仅平台超级管理员允许配置 ALL 或 CUSTOM 数据权限");
         }
         DataScopeRule normalized = new DataScopeRule();
         normalized.setScopeType(scopeType);

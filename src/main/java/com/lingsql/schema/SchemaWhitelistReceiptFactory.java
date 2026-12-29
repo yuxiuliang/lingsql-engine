@@ -21,7 +21,21 @@ import java.util.TreeSet;
  * @date 2026-08-16
  */
 @Component
-class SchemaWhitelistReceiptFactory {
+public class SchemaWhitelistReceiptFactory {
+
+    /**
+     * 计算规范化表白名单的 SHA-256 摘要，供同步收据发布与首问就绪一致性复核共用。
+     *
+     * @param configuredWhitelist 逗号分隔的表白名单
+     * @return 规范化白名单 SHA-256；白名单为空时返回 null
+     */
+    public String computeWhitelistDigest(String configuredWhitelist) {
+        Set<String> whitelist = normalizeWhitelist(configuredWhitelist);
+        if (whitelist.isEmpty()) {
+            return null;
+        }
+        return sha256(String.join("\n", whitelist));
+    }
 
     Snapshot verify(String configuredWhitelist, List<TableInfo> tables) {
         Set<String> whitelist = normalizeWhitelist(configuredWhitelist);

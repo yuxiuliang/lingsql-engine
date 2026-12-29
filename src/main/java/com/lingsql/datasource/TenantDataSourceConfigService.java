@@ -24,6 +24,7 @@ import java.sql.Statement;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Properties;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -67,6 +68,7 @@ public class TenantDataSourceConfigService {
         verifyReadOnlyConnection(request);
         request.setId(null);
         request.setTenantId(normalizeTenantId(request.getTenantId()));
+        request.setDriverClass(jdbcUrlValidator.resolveDriverClass(request.getDriverClass()));
         request.setSchemaSyncStatus(0);
         request.setLastSyncTime(null);
         resetSchemaReceipt(request);
@@ -87,7 +89,7 @@ public class TenantDataSourceConfigService {
         if (StringUtils.hasText(request.getPassword())) {
             config.setPassword(request.getPassword());
         }
-        config.setDriverClass(request.getDriverClass());
+        config.setDriverClass(jdbcUrlValidator.resolveDriverClass(request.getDriverClass()));
         config.setIsolationMode(request.getIsolationMode());
         config.setLogicColumn(request.getLogicColumn());
         config.setWhiteListTables(request.getWhiteListTables());
@@ -165,9 +167,8 @@ public class TenantDataSourceConfigService {
         String password = resolvePassword(request);
         try {
             Class.forName(driverClass);
-            DriverManager.setLoginTimeout(CONNECTION_TIMEOUT_SECONDS);
-            try (Connection connection = DriverManager.getConnection(
-                    request.getJdbcUrl(), request.getUsername(), password);
+            Properties connectionProps = buildConnectionProperties(request.getUsername(), password);
+            try (Connection connection = DriverManager.getConnection(request.getJdbcUrl(), connectionProps);
                  Statement statement = connection.createStatement()) {
                 statement.setQueryTimeout(CONNECTION_TIMEOUT_SECONDS);
                 statement.execute("SELECT 1");
@@ -182,6 +183,20 @@ public class TenantDataSourceConfigService {
             log.warn("测试租户数据库连接失败: driverClass={}", driverClass, ex);
             throw new BizException(ErrorCode.CONFIG_INVALID, "连接失败，请检查数据库配置后重试", ex);
         }
+    }
+
+    private Properties buildConnectionProperties(String username, String password) {
+        Properties props = new Properties();
+        if (username != null) {
+            props.setProperty("user", username);
+        }
+        if (password != null) {
+            props.setProperty("password", password);
+        }
+        String timeoutMillis = String.valueOf(CONNECTION_TIMEOUT_SECONDS * 1000);
+        props.setProperty("connectTimeout", timeoutMillis);
+        props.setProperty("socketTimeout", timeoutMillis);
+        return props;
     }
 
     private void verifyReadOnlyGrants(Statement statement) throws SQLException {
@@ -221,7 +236,7 @@ public class TenantDataSourceConfigService {
         return normalized.substring("GRANT ".length(), onIndex).trim();
     }
 
-    private void verifyAllowlistReadable(Statement statement, String whiteListTables) throws SQLException {
+    void verifyAllowlistReadable(Statement statement, String whiteListTables) throws SQLException {
         if (!StringUtils.hasText(whiteListTables)) {
             throw new BizException(ErrorCode.CONFIG_INVALID, "表白名单不能为空");
         }
@@ -240,7 +255,13 @@ public class TenantDataSourceConfigService {
             }
             // 表标识符已由 MYSQL_IDENTIFIER 白名单字符集严格校验（仅字母、数字、下划线、$，不含反引号），
             // 因此此处拼接的是受控标识符，不存在 SQL 注入可能；标识符无法使用占位符参数化。
-            statement.executeQuery("SELECT 1 FROM `" + table + "` LIMIT 0").close();
+            try {
+                statement.executeQuery("SELECT 1 FROM `" + table + "` LIMIT 0").close();
+            } catch (SQLException ex) {
+                log.warn("白名单表不可读: table={}, sqlState={}, errorCode={}",
+                        table, ex.getSQLState(), ex.getErrorCode());
+                throw new BizException(ErrorCode.CONFIG_INVALID, "白名单表不可读取或不存在：" + table, ex);
+            }
         }
     }
 

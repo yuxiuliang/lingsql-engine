@@ -9,6 +9,8 @@ import com.lingsql.agent.model.AiModelConfig;
 import com.lingsql.agent.model.ModelProbeView;
 import com.lingsql.agent.repository.AiModelConfigRepository;
 import com.lingsql.audit.service.AuditOperationExecutor;
+import com.lingsql.rbac.security.RbacSecurityUtils;
+import com.lingsql.rbac.security.SecureTenantResolver;
 import com.lingsql.schema.MetadataCacheService;
 import com.lingsql.schema.SchemaSynchronizationService;
 import com.lingsql.schema.SemanticConfigService;
@@ -16,6 +18,7 @@ import com.lingsql.schema.model.SchemaSynchronizationReceipt;
 import com.lingsql.schema.model.TableInfo;
 import com.lingsql.web.model.ModelHealthView;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -57,6 +60,7 @@ public class AdminController extends BaseController {
     @PostMapping("/model/{modelId}/probe")
     @PreAuthorize("hasAuthority('ADMIN:MODEL:HEALTH')")
     public ApiResponse<ModelProbeView> probeModel(@PathVariable Long modelId, HttpServletRequest http) {
+        requireSysAdmin();
         return auditOperationExecutor.execute(
                 "MODEL_PROBE",
                 "MODEL",
@@ -108,6 +112,7 @@ public class AdminController extends BaseController {
     @PostMapping("/model/enable/{modelId}")
     @PreAuthorize("hasAuthority('ADMIN:MODEL:ENABLE')")
     public ApiResponse<String> enableModel(@PathVariable Long modelId) {
+        requireSysAdmin();
         modelHealthService.enableModel(modelId);
         return ApiResponse.success("模型 [" + modelId + "] 已启用");
     }
@@ -123,6 +128,7 @@ public class AdminController extends BaseController {
     @PostMapping("/model/disable/{modelId}")
     @PreAuthorize("hasAuthority('ADMIN:MODEL:DISABLE')")
     public ApiResponse<String> disableModel(@PathVariable Long modelId) {
+        requireSysAdmin();
         modelHealthService.disableModel(modelId);
         return ApiResponse.success("模型 [" + modelId + "] 已禁用");
     }
@@ -137,6 +143,7 @@ public class AdminController extends BaseController {
     @GetMapping("/model/health")
     @PreAuthorize("hasAuthority('ADMIN:MODEL:HEALTH')")
     public ApiResponse<List<ModelHealthView>> listModelHealth() {
+        requireSysAdmin();
         List<AiModelConfig> models = modelConfigRepository.findAll();
         List<ModelHealthView> views = models.stream()
                 .map(model -> {
@@ -164,5 +171,11 @@ public class AdminController extends BaseController {
             tables = List.of();
         }
         return ApiResponse.success(tables);
+    }
+
+    private void requireSysAdmin() {
+        if (!SecureTenantResolver.isSysAdmin(RbacSecurityUtils.currentSession())) {
+            throw new AccessDeniedException("无权限访问");
+        }
     }
 }
