@@ -125,6 +125,7 @@ public interface BillingLedgerEventRepository extends JpaRepository<BillingLedge
                    MAX(create_time) AS latestTime
               FROM t_lingsql_engine_billing_ledger
              WHERE create_time >= :since
+               AND invocation_id IS NULL
              GROUP BY tenant_id, request_id
             HAVING SUM(CASE WHEN event_type = 0 THEN IFNULL(cost_amount, 0) ELSE 0 END) > 0
              ORDER BY latestTime DESC

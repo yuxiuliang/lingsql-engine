@@ -33,11 +33,13 @@ import com.lingsql.billing.model.VendorBillImportRequest;
 import com.lingsql.billing.model.VendorBillQuery;
 import com.lingsql.billing.service.VendorBillImportService;
 import com.lingsql.billing.service.VendorBillQueryService;
+import com.lingsql.common.exception.BizException;
 import com.lingsql.common.result.ApiResponse;
 import com.lingsql.common.result.PageResult;
 import com.lingsql.rbac.security.RbacSecurityUtils;
 import com.lingsql.rbac.security.RbacUserSession;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.format.annotation.DateTimeFormat;
@@ -52,6 +54,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.LocalDateTime;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -106,7 +109,7 @@ public class BillingAdminController {
      */
     @PostMapping("/policies")
     @PreAuthorize("hasAuthority('ADMIN:BILLING:WRITE')")
-    public ApiResponse<BillingPolicyVersion> createPolicy(@RequestBody BillingPolicyVersionRequest request, HttpServletRequest http) {
+    public ApiResponse<BillingPolicyVersion> createPolicy(@Valid @RequestBody BillingPolicyVersionRequest request, HttpServletRequest http) {
         if (!isSysAdmin()) {
             return ApiResponse.forbidden("无权限访问");
         }
@@ -132,7 +135,7 @@ public class BillingAdminController {
     @PutMapping("/policies/{id}")
     @PreAuthorize("hasAuthority('ADMIN:BILLING:WRITE')")
     public ApiResponse<BillingPolicyVersion> updatePolicy(@PathVariable Long id,
-                                                          @RequestBody BillingPolicyVersionRequest request,
+                                                          @Valid @RequestBody BillingPolicyVersionRequest request,
                                                           HttpServletRequest http) {
         if (!isSysAdmin()) {
             return ApiResponse.forbidden("无权限访问");
@@ -164,7 +167,7 @@ public class BillingAdminController {
         return auditOperationExecutor.execute(
                 "BILLING_POLICY_ACTIVATE",
                 "BILLING_POLICY",
-                "id=" + id,
+                Map.of("id", id),
                 http,
                 () -> billingAdminService.activatePolicyVersion(id)
         );
@@ -202,6 +205,8 @@ public class BillingAdminController {
         }
         try {
             return ApiResponse.success(billingAdminService.getOverride(tenantId));
+        } catch (BizException ex) {
+            throw ex;
         } catch (Exception ex) {
             log.warn("查询租户计费覆盖失败: tenantId={}", tenantId, ex);
             return ApiResponse.error(OVERRIDE_QUERY_ERROR_MESSAGE);
@@ -221,7 +226,7 @@ public class BillingAdminController {
     @PutMapping("/overrides/{tenantId}")
     @PreAuthorize("hasAuthority('ADMIN:BILLING:WRITE')")
     public ApiResponse<TenantBillingOverride> upsertOverride(@PathVariable String tenantId,
-                                                             @RequestBody TenantBillingOverrideRequest request,
+                                                             @Valid @RequestBody TenantBillingOverrideRequest request,
                                                              HttpServletRequest http) {
         if (!isSysAdmin()) {
             return ApiResponse.forbidden("无权限访问");
@@ -283,13 +288,25 @@ public class BillingAdminController {
     @PutMapping("/reconcile/logs/{id}/resolve")
     @PreAuthorize("hasAuthority('ADMIN:BILLING:WRITE')")
     public ApiResponse<BillingReconcileLogView> resolveReconcileLog(@PathVariable Long id,
-                                                                    @RequestBody(required = false) BillingReconcileResolveRequest request) {
+                                                                    @Valid @RequestBody(required = false) BillingReconcileResolveRequest request,
+                                                                    HttpServletRequest http) {
         if (!isSysAdmin()) {
             return ApiResponse.forbidden("无权限访问");
         }
         RbacUserSession session = RbacSecurityUtils.currentSession();
         String note = request == null ? null : request.getNote();
-        return ApiResponse.success(billingReconcileLogService.resolve(id, session == null ? null : session.getUserId(), note));
+        Map<String, Object> auditDetail = new LinkedHashMap<>();
+        auditDetail.put("id", id);
+        if (note != null) {
+            auditDetail.put("note", note);
+        }
+        return auditOperationExecutor.execute(
+                "BILLING_RECONCILE_RESOLVE",
+                "BILLING_RECONCILE_LOG",
+                auditDetail,
+                http,
+                () -> billingReconcileLogService.resolve(id, session == null ? null : session.getUserId(), note)
+        );
     }
 
     /**
@@ -342,7 +359,7 @@ public class BillingAdminController {
     @PreAuthorize("hasAuthority('ADMIN:BILLING:WRITE')")
     public ApiResponse<PhysicalBillingResolutionReceipt> resolveInvocation(
             @PathVariable String invocationId,
-            @RequestBody BillingInvocationResolutionRequest request,
+            @Valid @RequestBody BillingInvocationResolutionRequest request,
             HttpServletRequest http
     ) {
         if (!isSysAdmin()) {
@@ -382,7 +399,7 @@ public class BillingAdminController {
     @PostMapping("/vendor-bills/import")
     @PreAuthorize("hasAuthority('ADMIN:BILLING:WRITE')")
     public ApiResponse<VendorBillImportReport> importVendorBills(
-            @RequestBody(required = false) VendorBillImportRequest request,
+            @Valid @RequestBody(required = false) VendorBillImportRequest request,
             HttpServletRequest http
     ) {
         if (!isSysAdmin()) {
@@ -488,7 +505,7 @@ public class BillingAdminController {
     @PostMapping("/acceptance/sessions")
     @PreAuthorize("hasAuthority('ADMIN:BILLING:WRITE')")
     public ApiResponse<BillingAcceptanceSessionReceipt> openAcceptanceSession(
-            @RequestBody BillingAcceptanceOpenRequest request,
+            @Valid @RequestBody BillingAcceptanceOpenRequest request,
             HttpServletRequest http
     ) {
         if (!isSysAdmin()) {
@@ -517,7 +534,7 @@ public class BillingAdminController {
     @PreAuthorize("hasAuthority('ADMIN:BILLING:WRITE')")
     public ApiResponse<BillingAcceptanceReceipt> closeAcceptanceSession(
             @PathVariable String sessionId,
-            @RequestBody BillingAcceptanceCloseRequest request,
+            @Valid @RequestBody BillingAcceptanceCloseRequest request,
             HttpServletRequest http
     ) {
         if (!isSysAdmin()) {

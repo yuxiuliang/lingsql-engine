@@ -12,8 +12,9 @@ import com.lingsql.billing.invocation.PhysicalModelInvocation;
 import com.lingsql.billing.invocation.PhysicalModelResponse;
 import com.lingsql.common.exception.BizException;
 import com.lingsql.common.exception.ErrorCode;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -42,7 +43,6 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class SpringAiModelGatewayImpl implements IModelGateway {
 
     private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(60);
@@ -54,7 +54,31 @@ public class SpringAiModelGatewayImpl implements IModelGateway {
     private final OpenAiCompatibleNoAuthClient noAuthClient;
     private final OpenAiEndpointResolver endpointResolver;
     private final IPhysicalModelBilling physicalModelBilling;
+    private final int maxTokens;
     private final ConcurrentHashMap<Long, SpringAiModelHolder> modelCache = new ConcurrentHashMap<>();
+
+    public SpringAiModelGatewayImpl(ModelRouter modelRouter,
+                                    ModelHealthService healthService,
+                                    OpenAiCompatibleNoAuthClient noAuthClient,
+                                    OpenAiEndpointResolver endpointResolver,
+                                    IPhysicalModelBilling physicalModelBilling) {
+        this(modelRouter, healthService, noAuthClient, endpointResolver, physicalModelBilling, DEFAULT_MAX_TOKENS);
+    }
+
+    @Autowired
+    public SpringAiModelGatewayImpl(ModelRouter modelRouter,
+                                    ModelHealthService healthService,
+                                    OpenAiCompatibleNoAuthClient noAuthClient,
+                                    OpenAiEndpointResolver endpointResolver,
+                                    IPhysicalModelBilling physicalModelBilling,
+                                    @Value("${lingsql.model.max-tokens:512}") int maxTokens) {
+        this.modelRouter = modelRouter;
+        this.healthService = healthService;
+        this.noAuthClient = noAuthClient;
+        this.endpointResolver = endpointResolver;
+        this.physicalModelBilling = physicalModelBilling;
+        this.maxTokens = maxTokens > 0 ? maxTokens : DEFAULT_MAX_TOKENS;
+    }
 
     /**
      * 发送聊天请求。
@@ -191,7 +215,7 @@ public class SpringAiModelGatewayImpl implements IModelGateway {
                     invocation,
                     () -> {
                         ModelResponse response = prepared.invoke();
-                        return new PhysicalModelResponse<>(response, response.tokenCount(), null);
+                        return new PhysicalModelResponse<>(response, response.tokenCount(), response.providerRequestId());
                     }
             );
         } catch (BillingInvocationUnknownException exception) {
@@ -253,7 +277,15 @@ public class SpringAiModelGatewayImpl implements IModelGateway {
         String content = response == null || response.getResult() == null
                 ? null
                 : response.getResult().getOutput().getText();
-        return new ModelResponse(content, resolveTokenCount(response));
+        return new ModelResponse(content, resolveTokenCount(response), resolveProviderRequestId(response));
+    }
+
+    private String resolveProviderRequestId(ChatResponse response) {
+        if (response == null || response.getMetadata() == null) {
+            return null;
+        }
+        String id = response.getMetadata().getId();
+        return id == null || id.isBlank() ? null : id.trim();
     }
 
     private void validateModelConfig(AiModelConfig modelConfig) {
@@ -274,7 +306,7 @@ public class SpringAiModelGatewayImpl implements IModelGateway {
     private int resolveMaximumBillableTokens(ModelCallCommand command) {
         long promptBytes = command.systemPrompt().getBytes(StandardCharsets.UTF_8).length
                 + (long) command.userPrompt().getBytes(StandardCharsets.UTF_8).length;
-        return (int) Math.min(Integer.MAX_VALUE, promptBytes + DEFAULT_MAX_TOKENS);
+        return (int) Math.min(Integer.MAX_VALUE, promptBytes + maxTokens);
     }
 
     private String hashPrompt(String systemPrompt, String userPrompt) {
@@ -351,7 +383,7 @@ public class SpringAiModelGatewayImpl implements IModelGateway {
                 .apiKey(resolveApiKey(modelConfig.getApiKey()))
                 .model(modelConfig.getModelName().trim())
                 .temperature(DEFAULT_TEMPERATURE)
-                .maxTokens(DEFAULT_MAX_TOKENS)
+                .maxTokens(maxTokens)
                 .timeout(DEFAULT_TIMEOUT)
                 .maxRetries(0)
                 .build();

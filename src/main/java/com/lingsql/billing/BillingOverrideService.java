@@ -11,6 +11,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
 /**
@@ -58,9 +59,15 @@ public class BillingOverrideService {
                     return created;
                 });
         if (request.getPriceMultiplier() != null) {
+            if (request.getPriceMultiplier().compareTo(BigDecimal.ZERO) <= 0) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "加价倍率必须大于0");
+            }
             override.setPriceMultiplier(request.getPriceMultiplier());
         }
         if (request.getStatus() != null) {
+            if (request.getStatus() != 0 && request.getStatus() != 1) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "状态值非法");
+            }
             override.setStatus(request.getStatus());
         }
         if (request.getRemark() != null) {

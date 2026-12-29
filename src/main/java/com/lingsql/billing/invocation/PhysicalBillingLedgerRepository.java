@@ -48,20 +48,24 @@ class PhysicalBillingLedgerRepository {
     }
 
     /**
-     * 该物理调用是否已经写过退款账本行（seq=2）。
+     * 判断该物理调用是否已写入真实退款或取消账本行（REFUND / CANCEL）。
      *
-     * <p>调用失败进入 UNKNOWN 时已经退过一次款；人工裁决为「确认未计费」时**不得再次退款**，
-     * 否则就是给客户退两次钱。裁决路径据此跳过退款与账本写入，只收口状态。</p>
+     * <p>必须同时核验 {@code event_type = 1} 与 {@code event_name IN ('REFUND', 'CANCEL')}，
+     * 不得仅凭 {@code event_seq = 2} 推断已退款，避免将非退款账本误判为已退回客户余额。</p>
      *
      * @param invocationId 物理调用标识
-     * @return 已存在退款行时返回 true
+     * @return 已存在真实退款/取消账本行时返回 true
      * @author 余炘洋
      * @date 2026-10-27
      */
     boolean hasRefundEvent(String invocationId) {
         Integer count = jdbcTemplate.queryForObject(
-                "SELECT COUNT(1) FROM t_lingsql_engine_billing_ledger WHERE request_id = :invocationId AND event_seq = 2",
-                new MapSqlParameterSource("invocationId", invocationId),
+                "SELECT COUNT(1) FROM t_lingsql_engine_billing_ledger "
+                        + "WHERE request_id = :invocationId "
+                        + "AND event_type = :refundEventType "
+                        + "AND event_name IN ('REFUND', 'CANCEL')",
+                new MapSqlParameterSource("invocationId", invocationId)
+                        .addValue("refundEventType", EVENT_REFUND),
                 Integer.class);
         return count != null && count > 0;
     }

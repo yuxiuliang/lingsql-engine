@@ -11,13 +11,14 @@ import com.lingsql.datasource.TenantDataSourceConfigService;
 import com.lingsql.rbac.security.RbacSecurityUtils;
 import com.lingsql.rbac.security.RbacUserSession;
 import com.lingsql.rbac.security.SecureTenantResolver;
+import com.lingsql.schema.SemanticConfigService;
 import com.lingsql.schema.entity.JoinRule;
 import com.lingsql.schema.entity.SemanticLexiconItem;
 import com.lingsql.schema.repository.JoinRuleRepository;
 import com.lingsql.schema.repository.SemanticLexiconRepository;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import lombok.extern.slf4j.Slf4j;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.util.StringUtils;
@@ -30,12 +31,17 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.validation.Valid;
 import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.regex.Pattern;
 
 /**
  * 配置管理接口，提供租户、模型、语义字典与 Join 规则的管理能力。
@@ -45,15 +51,42 @@ import java.util.Map;
  */
 @RestController
 @RequestMapping("/api/v1/admin/config")
-@RequiredArgsConstructor
 @Slf4j
 public class AdminConfigController {
+
+    private static final int MAX_TERM_LENGTH = 128;
+    private static final Pattern TABLE_IDENTIFIER_PATTERN = Pattern.compile("[A-Za-z_][A-Za-z0-9_$.]{0,63}");
 
     private final TenantDataSourceConfigService tenantDataSourceConfigService;
     private final ModelConfigService modelConfigService;
     private final SemanticLexiconRepository semanticLexiconRepository;
     private final JoinRuleRepository joinRuleRepository;
     private final AuditOperationExecutor auditOperationExecutor;
+    private final SemanticConfigService semanticConfigService;
+
+    public AdminConfigController(TenantDataSourceConfigService tenantDataSourceConfigService,
+                                 ModelConfigService modelConfigService,
+                                 SemanticLexiconRepository semanticLexiconRepository,
+                                 JoinRuleRepository joinRuleRepository,
+                                 AuditOperationExecutor auditOperationExecutor) {
+        this(tenantDataSourceConfigService, modelConfigService, semanticLexiconRepository,
+                joinRuleRepository, auditOperationExecutor, null);
+    }
+
+    @Autowired
+    public AdminConfigController(TenantDataSourceConfigService tenantDataSourceConfigService,
+                                 ModelConfigService modelConfigService,
+                                 SemanticLexiconRepository semanticLexiconRepository,
+                                 JoinRuleRepository joinRuleRepository,
+                                 AuditOperationExecutor auditOperationExecutor,
+                                 SemanticConfigService semanticConfigService) {
+        this.tenantDataSourceConfigService = tenantDataSourceConfigService;
+        this.modelConfigService = modelConfigService;
+        this.semanticLexiconRepository = semanticLexiconRepository;
+        this.joinRuleRepository = joinRuleRepository;
+        this.auditOperationExecutor = auditOperationExecutor;
+        this.semanticConfigService = semanticConfigService;
+    }
 
     /**
      * 查询租户配置列表。
@@ -82,7 +115,7 @@ public class AdminConfigController {
      */
     @PostMapping("/tenant")
     @PreAuthorize("hasAuthority('ADMIN:TENANT:WRITE')")
-    public ApiResponse<TenantDbConfig> createTenant(@RequestBody TenantDbConfig request, HttpServletRequest http) {
+    public ApiResponse<TenantDbConfig> createTenant(@Valid @RequestBody TenantDbConfig request, HttpServletRequest http) {
         if (!isSysAdmin()) {
             return ApiResponse.forbidden("无权限访问");
         }
@@ -105,7 +138,7 @@ public class AdminConfigController {
      */
     @PostMapping("/tenant/test-connection")
     @PreAuthorize("hasAuthority('ADMIN:TENANT:TEST')")
-    public ApiResponse<String> testTenantConnection(@RequestBody TenantDbConfig request) {
+    public ApiResponse<String> testTenantConnection(@Valid @RequestBody TenantDbConfig request) {
         if (!isSysAdmin()) {
             return ApiResponse.forbidden("无权限访问");
         }
@@ -125,7 +158,7 @@ public class AdminConfigController {
      */
     @PutMapping("/tenant/{id}")
     @PreAuthorize("hasAuthority('ADMIN:TENANT:WRITE')")
-    public ApiResponse<TenantDbConfig> updateTenant(@PathVariable Long id, @RequestBody TenantDbConfig request, HttpServletRequest http) {
+    public ApiResponse<TenantDbConfig> updateTenant(@PathVariable Long id, @Valid @RequestBody TenantDbConfig request, HttpServletRequest http) {
         if (!isSysAdmin()) {
             return ApiResponse.forbidden("无权限访问");
         }
@@ -166,7 +199,7 @@ public class AdminConfigController {
         return auditOperationExecutor.executeVoid(
                 "TENANT_DELETE",
                 "TENANT",
-                "id=" + id,
+                Map.of("id", id),
                 http,
                 () -> tenantDataSourceConfigService.delete(id),
                 "租户配置已删除"
@@ -200,7 +233,7 @@ public class AdminConfigController {
      */
     @PostMapping("/model")
     @PreAuthorize("hasAuthority('ADMIN:MODEL:WRITE')")
-    public ApiResponse<AiModelConfig> createModel(@RequestBody AiModelConfig request, HttpServletRequest http) {
+    public ApiResponse<AiModelConfig> createModel(@Valid @RequestBody AiModelConfig request, HttpServletRequest http) {
         if (!isSysAdmin()) {
             return ApiResponse.forbidden("无权限访问");
         }
@@ -225,7 +258,7 @@ public class AdminConfigController {
      */
     @PutMapping("/model/{id}")
     @PreAuthorize("hasAuthority('ADMIN:MODEL:WRITE')")
-    public ApiResponse<AiModelConfig> updateModel(@PathVariable Long id, @RequestBody AiModelConfig request, HttpServletRequest http) {
+    public ApiResponse<AiModelConfig> updateModel(@PathVariable Long id, @Valid @RequestBody AiModelConfig request, HttpServletRequest http) {
         if (!isSysAdmin()) {
             return ApiResponse.forbidden("无权限访问");
         }
@@ -256,7 +289,7 @@ public class AdminConfigController {
         return auditOperationExecutor.executeVoid(
                 "MODEL_DELETE",
                 "MODEL",
-                "id=" + id,
+                Map.of("id", id),
                 http,
                 () -> modelConfigService.delete(id),
                 "模型配置已删除"
@@ -303,14 +336,26 @@ public class AdminConfigController {
      */
     @PostMapping("/semantic")
     @PreAuthorize("hasAuthority('ADMIN:SEMANTIC:WRITE')")
-    public ApiResponse<SemanticLexiconItem> createSemantic(@RequestBody SemanticLexiconItem request) {
-        validateSemanticMapping(request.getMapping());
-        request.setId(null);
-        String resolvedTenantId = SecureTenantResolver.resolveSecureTenantId(request.getTenantId());
-        request.setTenantId(normalizeTenantId(resolvedTenantId));
-        request.setCreateTime(LocalDateTime.now());
-        request.setUpdateTime(LocalDateTime.now());
-        return ApiResponse.success(semanticLexiconRepository.save(request));
+    public ApiResponse<SemanticLexiconItem> createSemantic(@Valid @RequestBody SemanticLexiconItem request) {
+        validateSemanticItem(request);
+        String resolvedTenantId = normalizeTenantId(SecureTenantResolver.resolveSecureTenantId(request.getTenantId()));
+        return auditOperationExecutor.execute(
+                "SEMANTIC_CREATE",
+                "SEMANTIC_LEXICON",
+                semanticAuditDetail(null, resolvedTenantId, request),
+                currentHttpRequest(),
+                () -> {
+                    request.setId(null);
+                    request.setTenantId(resolvedTenantId);
+                    request.setTerm(request.getTerm().trim());
+                    request.setMapping(request.getMapping().trim());
+                    request.setCreateTime(LocalDateTime.now());
+                    request.setUpdateTime(LocalDateTime.now());
+                    SemanticLexiconItem saved = semanticLexiconRepository.save(request);
+                    clearSemanticCache(saved.getTenantId());
+                    return saved;
+                }
+        );
     }
 
     /**
@@ -324,23 +369,35 @@ public class AdminConfigController {
      */
     @PutMapping("/semantic/{id}")
     @PreAuthorize("hasAuthority('ADMIN:SEMANTIC:WRITE')")
-    public ApiResponse<SemanticLexiconItem> updateSemantic(@PathVariable Long id, @RequestBody SemanticLexiconItem request) {
-        validateSemanticMapping(request.getMapping());
-        SemanticLexiconItem item = semanticLexiconRepository.findById(id)
-                .orElseThrow(() -> new BizException(ErrorCode.NOT_FOUND, "语义字典不存在"));
+    public ApiResponse<SemanticLexiconItem> updateSemantic(@PathVariable Long id, @Valid @RequestBody SemanticLexiconItem request) {
+        validateSemanticItem(request);
         String resolvedTenantId = SecureTenantResolver.resolveSecureTenantId(request.getTenantId());
-        if (!isSysAdmin()) {
-            if (!StringUtils.hasText(item.getTenantId()) || !item.getTenantId().equalsIgnoreCase(resolvedTenantId)) {
-                throw new AccessDeniedException("无权限访问");
-            }
-        }
-        item.setTenantId(normalizeTenantId(isSysAdmin() ? request.getTenantId() : resolvedTenantId));
-        item.setTerm(request.getTerm());
-        item.setMapping(request.getMapping());
-        item.setDescription(request.getDescription());
-        item.setStatus(request.getStatus());
-        item.setUpdateTime(LocalDateTime.now());
-        return ApiResponse.success(semanticLexiconRepository.save(item));
+        String targetTenantId = normalizeTenantId(isSysAdmin() ? request.getTenantId() : resolvedTenantId);
+        return auditOperationExecutor.execute(
+                "SEMANTIC_UPDATE",
+                "SEMANTIC_LEXICON",
+                semanticAuditDetail(id, targetTenantId, request),
+                currentHttpRequest(),
+                () -> {
+                    SemanticLexiconItem item = semanticLexiconRepository.findById(id)
+                            .orElseThrow(() -> new BizException(ErrorCode.NOT_FOUND, "语义字典不存在"));
+                    if (!isSysAdmin()) {
+                        if (!StringUtils.hasText(item.getTenantId()) || !item.getTenantId().equalsIgnoreCase(resolvedTenantId)) {
+                            throw new AccessDeniedException("无权限访问");
+                        }
+                    }
+                    String previousTenantId = item.getTenantId();
+                    item.setTenantId(targetTenantId);
+                    item.setTerm(request.getTerm().trim());
+                    item.setMapping(request.getMapping().trim());
+                    item.setDescription(request.getDescription());
+                    item.setStatus(request.getStatus());
+                    item.setUpdateTime(LocalDateTime.now());
+                    SemanticLexiconItem saved = semanticLexiconRepository.save(item);
+                    clearSemanticCache(previousTenantId, saved.getTenantId());
+                    return saved;
+                }
+        );
     }
 
     /**
@@ -354,16 +411,26 @@ public class AdminConfigController {
     @DeleteMapping("/semantic/{id}")
     @PreAuthorize("hasAuthority('ADMIN:SEMANTIC:DELETE')")
     public ApiResponse<String> deleteSemantic(@PathVariable Long id) {
-        SemanticLexiconItem item = semanticLexiconRepository.findById(id)
-                .orElseThrow(() -> new BizException(ErrorCode.NOT_FOUND, "语义字典不存在"));
-        if (!isSysAdmin()) {
-            String resolvedTenantId = SecureTenantResolver.resolveSecureTenantId(null);
-            if (!StringUtils.hasText(item.getTenantId()) || !item.getTenantId().equalsIgnoreCase(resolvedTenantId)) {
-                throw new AccessDeniedException("无权限访问");
-            }
-        }
-        semanticLexiconRepository.deleteById(id);
-        return ApiResponse.success("语义字典已删除");
+        return auditOperationExecutor.executeVoid(
+                "SEMANTIC_DELETE",
+                "SEMANTIC_LEXICON",
+                Map.of("id", id),
+                currentHttpRequest(),
+                () -> {
+                    SemanticLexiconItem item = semanticLexiconRepository.findById(id)
+                            .orElseThrow(() -> new BizException(ErrorCode.NOT_FOUND, "语义字典不存在"));
+                    if (!isSysAdmin()) {
+                        String resolvedTenantId = SecureTenantResolver.resolveSecureTenantId(null);
+                        if (!StringUtils.hasText(item.getTenantId()) || !item.getTenantId().equalsIgnoreCase(resolvedTenantId)) {
+                            throw new AccessDeniedException("无权限访问");
+                        }
+                    }
+                    String tenantId = item.getTenantId();
+                    semanticLexiconRepository.deleteById(id);
+                    clearSemanticCache(tenantId);
+                },
+                "语义字典已删除"
+        );
     }
 
     /**
@@ -394,13 +461,27 @@ public class AdminConfigController {
      */
     @PostMapping("/join-rule")
     @PreAuthorize("hasAuthority('ADMIN:JOIN:WRITE')")
-    public ApiResponse<JoinRule> createJoinRule(@RequestBody JoinRule request) {
-        request.setId(null);
-        String resolvedTenantId = SecureTenantResolver.resolveSecureTenantId(request.getTenantId());
-        request.setTenantId(normalizeTenantId(resolvedTenantId));
-        request.setCreateTime(LocalDateTime.now());
-        request.setUpdateTime(LocalDateTime.now());
-        return ApiResponse.success(joinRuleRepository.save(request));
+    public ApiResponse<JoinRule> createJoinRule(@Valid @RequestBody JoinRule request) {
+        validateJoinRule(request);
+        String resolvedTenantId = normalizeTenantId(SecureTenantResolver.resolveSecureTenantId(request.getTenantId()));
+        return auditOperationExecutor.execute(
+                "JOIN_RULE_CREATE",
+                "JOIN_RULE",
+                joinRuleAuditDetail(null, resolvedTenantId, request),
+                currentHttpRequest(),
+                () -> {
+                    request.setId(null);
+                    request.setTenantId(resolvedTenantId);
+                    request.setLeftTable(request.getLeftTable().trim());
+                    request.setRightTable(request.getRightTable().trim());
+                    request.setOnExpr(request.getOnExpr().trim());
+                    request.setCreateTime(LocalDateTime.now());
+                    request.setUpdateTime(LocalDateTime.now());
+                    JoinRule saved = joinRuleRepository.save(request);
+                    clearSemanticCache(saved.getTenantId());
+                    return saved;
+                }
+        );
     }
 
     /**
@@ -414,23 +495,36 @@ public class AdminConfigController {
      */
     @PutMapping("/join-rule/{id}")
     @PreAuthorize("hasAuthority('ADMIN:JOIN:WRITE')")
-    public ApiResponse<JoinRule> updateJoinRule(@PathVariable Long id, @RequestBody JoinRule request) {
-        JoinRule item = joinRuleRepository.findById(id)
-                .orElseThrow(() -> new BizException(ErrorCode.NOT_FOUND, "Join 规则不存在"));
+    public ApiResponse<JoinRule> updateJoinRule(@PathVariable Long id, @Valid @RequestBody JoinRule request) {
+        validateJoinRule(request);
         String resolvedTenantId = SecureTenantResolver.resolveSecureTenantId(request.getTenantId());
-        if (!isSysAdmin()) {
-            if (!StringUtils.hasText(item.getTenantId()) || !item.getTenantId().equalsIgnoreCase(resolvedTenantId)) {
-                throw new AccessDeniedException("无权限访问");
-            }
-        }
-        item.setTenantId(normalizeTenantId(isSysAdmin() ? request.getTenantId() : resolvedTenantId));
-        item.setLeftTable(request.getLeftTable());
-        item.setRightTable(request.getRightTable());
-        item.setOnExpr(request.getOnExpr());
-        item.setDescription(request.getDescription());
-        item.setStatus(request.getStatus());
-        item.setUpdateTime(LocalDateTime.now());
-        return ApiResponse.success(joinRuleRepository.save(item));
+        String targetTenantId = normalizeTenantId(isSysAdmin() ? request.getTenantId() : resolvedTenantId);
+        return auditOperationExecutor.execute(
+                "JOIN_RULE_UPDATE",
+                "JOIN_RULE",
+                joinRuleAuditDetail(id, targetTenantId, request),
+                currentHttpRequest(),
+                () -> {
+                    JoinRule item = joinRuleRepository.findById(id)
+                            .orElseThrow(() -> new BizException(ErrorCode.NOT_FOUND, "Join 规则不存在"));
+                    if (!isSysAdmin()) {
+                        if (!StringUtils.hasText(item.getTenantId()) || !item.getTenantId().equalsIgnoreCase(resolvedTenantId)) {
+                            throw new AccessDeniedException("无权限访问");
+                        }
+                    }
+                    String previousTenantId = item.getTenantId();
+                    item.setTenantId(targetTenantId);
+                    item.setLeftTable(request.getLeftTable().trim());
+                    item.setRightTable(request.getRightTable().trim());
+                    item.setOnExpr(request.getOnExpr().trim());
+                    item.setDescription(request.getDescription());
+                    item.setStatus(request.getStatus());
+                    item.setUpdateTime(LocalDateTime.now());
+                    JoinRule saved = joinRuleRepository.save(item);
+                    clearSemanticCache(previousTenantId, saved.getTenantId());
+                    return saved;
+                }
+        );
     }
 
     /**
@@ -444,16 +538,108 @@ public class AdminConfigController {
     @DeleteMapping("/join-rule/{id}")
     @PreAuthorize("hasAuthority('ADMIN:JOIN:DELETE')")
     public ApiResponse<String> deleteJoinRule(@PathVariable Long id) {
-        JoinRule item = joinRuleRepository.findById(id)
-                .orElseThrow(() -> new BizException(ErrorCode.NOT_FOUND, "Join 规则不存在"));
-        if (!isSysAdmin()) {
-            String resolvedTenantId = SecureTenantResolver.resolveSecureTenantId(null);
-            if (!StringUtils.hasText(item.getTenantId()) || !item.getTenantId().equalsIgnoreCase(resolvedTenantId)) {
-                throw new AccessDeniedException("无权限访问");
-            }
+        return auditOperationExecutor.executeVoid(
+                "JOIN_RULE_DELETE",
+                "JOIN_RULE",
+                Map.of("id", id),
+                currentHttpRequest(),
+                () -> {
+                    JoinRule item = joinRuleRepository.findById(id)
+                            .orElseThrow(() -> new BizException(ErrorCode.NOT_FOUND, "Join 规则不存在"));
+                    if (!isSysAdmin()) {
+                        String resolvedTenantId = SecureTenantResolver.resolveSecureTenantId(null);
+                        if (!StringUtils.hasText(item.getTenantId()) || !item.getTenantId().equalsIgnoreCase(resolvedTenantId)) {
+                            throw new AccessDeniedException("无权限访问");
+                        }
+                    }
+                    String tenantId = item.getTenantId();
+                    joinRuleRepository.deleteById(id);
+                    clearSemanticCache(tenantId);
+                },
+                "Join 规则已删除"
+        );
+    }
+
+    private void validateSemanticItem(SemanticLexiconItem request) {
+        if (request == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "语义字典配置不能为空");
         }
-        joinRuleRepository.deleteById(id);
-        return ApiResponse.success("Join 规则已删除");
+        if (!StringUtils.hasText(request.getTerm()) || request.getTerm().trim().length() > MAX_TERM_LENGTH) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "术语名称不能为空且长度不能超过128");
+        }
+        validateSemanticMapping(request.getMapping());
+    }
+
+    private void validateJoinRule(JoinRule request) {
+        if (request == null) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "Join 规则不能为空");
+        }
+        if (!StringUtils.hasText(request.getLeftTable())
+                || !TABLE_IDENTIFIER_PATTERN.matcher(request.getLeftTable().trim()).matches()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "左表名格式非法");
+        }
+        if (!StringUtils.hasText(request.getRightTable())
+                || !TABLE_IDENTIFIER_PATTERN.matcher(request.getRightTable().trim()).matches()) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "右表名格式非法");
+        }
+        if (!StringUtils.hasText(request.getOnExpr())) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "Join 条件表达式不能为空");
+        }
+        try {
+            CCJSqlParserUtil.parseCondExpression(request.getOnExpr().trim());
+        } catch (Exception ex) {
+            log.warn("Join 条件表达式语法校验失败: onExpr={}", request.getOnExpr(), ex);
+            throw new BizException(ErrorCode.INVALID_PARAM, "Join 条件表达式语法错误", ex);
+        }
+    }
+
+    private Map<String, Object> semanticAuditDetail(Long id, String tenantId, SemanticLexiconItem request) {
+        Map<String, Object> detail = new LinkedHashMap<>();
+        if (id != null) {
+            detail.put("id", id);
+        }
+        detail.put("tenantId", tenantId);
+        detail.put("term", request == null ? null : request.getTerm());
+        detail.put("status", request == null ? null : request.getStatus());
+        return detail;
+    }
+
+    private Map<String, Object> joinRuleAuditDetail(Long id, String tenantId, JoinRule request) {
+        Map<String, Object> detail = new LinkedHashMap<>();
+        if (id != null) {
+            detail.put("id", id);
+        }
+        detail.put("tenantId", tenantId);
+        detail.put("leftTable", request == null ? null : request.getLeftTable());
+        detail.put("rightTable", request == null ? null : request.getRightTable());
+        detail.put("status", request == null ? null : request.getStatus());
+        return detail;
+    }
+
+    private void clearSemanticCache(String tenantId) {
+        if (semanticConfigService == null) {
+            return;
+        }
+        try {
+            semanticConfigService.clearCache(tenantId);
+        } catch (RuntimeException ex) {
+            log.warn("自动清理语义配置缓存失败: tenantId={}", tenantId, ex);
+        }
+    }
+
+    private void clearSemanticCache(String firstTenantId, String secondTenantId) {
+        clearSemanticCache(firstTenantId);
+        if (!Objects.equals(firstTenantId, secondTenantId)) {
+            clearSemanticCache(secondTenantId);
+        }
+    }
+
+    private HttpServletRequest currentHttpRequest() {
+        var attributes = RequestContextHolder.getRequestAttributes();
+        if (attributes instanceof ServletRequestAttributes servletAttributes) {
+            return servletAttributes.getRequest();
+        }
+        return null;
     }
 
     /**

@@ -169,6 +169,11 @@ public class BillingLedgerService {
         if (reserveEvents.isEmpty()) {
             return false;
         }
+        // 逐物理模型调用账本由物理调用资金状态机与人工裁决闭环独占管理，
+        // 禁止旧式对账任务为其伪造 CLOSE 行（否则会占掉 event_seq=2 破坏 UNKNOWN 裁决）。
+        if (reserveEvents.stream().anyMatch(event -> StringUtils.hasText(event.getInvocationId()))) {
+            return false;
+        }
         int nextEventSeq = reserveEvents.stream()
                 .map(BillingLedgerEvent::getEventSeq)
                 .filter(value -> value != null && value > 0)

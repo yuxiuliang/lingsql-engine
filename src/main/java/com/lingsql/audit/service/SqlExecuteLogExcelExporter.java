@@ -152,7 +152,10 @@ public class SqlExecuteLogExcelExporter {
     }
 
     /**
-     * 对导出文本执行 Excel 注入防护，并裁剪超长内容。
+     * 对导出文本执行 Excel 公式注入防护，并裁剪超长内容。
+     *
+     * <p>忽略前导空格与换行后检测公式触发字符（{@code = + - @ \t}），
+     * 并先补齐单引号前缀再裁剪至 32767 字符上限，避免超长公式文本加前缀后变为 32768 字符导致导出崩溃。</p>
      *
      * @param text 原始文本
      * @return 安全文本
@@ -164,14 +167,25 @@ public class SqlExecuteLogExcelExporter {
             return "";
         }
         String normalized = text.replace("\r\n", "\n").replace('\r', '\n');
-        if (normalized.length() > MAX_CELL_TEXT_LENGTH) {
-            normalized = normalized.substring(0, MAX_CELL_TEXT_LENGTH);
+        String safe = needsFormulaEscape(normalized) ? "'" + normalized : normalized;
+        if (safe.length() > MAX_CELL_TEXT_LENGTH) {
+            return safe.substring(0, MAX_CELL_TEXT_LENGTH);
         }
-        char firstChar = normalized.charAt(0);
-        if (firstChar == '=' || firstChar == '+' || firstChar == '-' || firstChar == '@' || firstChar == '\t') {
-            return "'" + normalized;
+        return safe;
+    }
+
+    private boolean needsFormulaEscape(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch == '=' || ch == '+' || ch == '-' || ch == '@' || ch == '\t') {
+                return true;
+            }
+            if (ch == ' ' || ch == '\n') {
+                continue;
+            }
+            return false;
         }
-        return normalized;
+        return false;
     }
 
     private CellStyle createHeaderStyle(XSSFWorkbook workbook) {

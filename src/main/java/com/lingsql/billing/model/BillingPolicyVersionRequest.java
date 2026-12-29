@@ -1,5 +1,9 @@
 package com.lingsql.billing.model;
 
+import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.Size;
 import lombok.Data;
 
 import java.math.BigDecimal;
@@ -20,6 +24,7 @@ public class BillingPolicyVersionRequest {
      * @author 余炘洋
      * @date 2026-01-27
      */
+    @Size(max = 64, message = "计费版本号长度不能超过64")
     private String versionCode;
 
     /**
@@ -28,6 +33,8 @@ public class BillingPolicyVersionRequest {
      * @author 余炘洋
      * @date 2026-01-27
      */
+    @Min(value = 0, message = "状态值非法")
+    @Max(value = 1, message = "状态值非法")
     private Integer status;
 
     /**
@@ -36,6 +43,7 @@ public class BillingPolicyVersionRequest {
      * @author 余炘洋
      * @date 2026-01-27
      */
+    @Size(max = 64, message = "生效时间格式过长")
     private String effectiveTime;
 
     /**
@@ -68,6 +76,7 @@ public class BillingPolicyVersionRequest {
      * @author 余炘洋
      * @date 2026-01-27
      */
+    @Min(value = 0, message = "默认单价不能为负数")
     private Long defaultUnitCost;
 
     /**
@@ -76,6 +85,7 @@ public class BillingPolicyVersionRequest {
      * @author 余炘洋
      * @date 2026-01-27
      */
+    @Min(value = 0, message = "默认每日调用上限不能为负数")
     private Integer defaultDailyLimit;
 
     /**
@@ -84,6 +94,7 @@ public class BillingPolicyVersionRequest {
      * @author 余炘洋
      * @date 2026-01-27
      */
+    @Min(value = 0, message = "默认每日Token上限不能为负数")
     private Long defaultDailyTokenLimit;
 
     /**
@@ -92,6 +103,7 @@ public class BillingPolicyVersionRequest {
      * @author 余炘洋
      * @date 2026-01-27
      */
+    @DecimalMin(value = "0.0001", message = "默认租户权重必须大于0")
     private BigDecimal defaultTenantWeight;
 
     /**
@@ -100,5 +112,6 @@ public class BillingPolicyVersionRequest {
      * @author 余炘洋
      * @date 2026-01-27
      */
+    @Size(max = 500, message = "说明长度不能超过500")
     private String description;
 }

@@ -49,7 +49,7 @@ class SpringAiModelGatewayImplTest {
     void returnsPrimaryResultWithBillingEvidence() {
         AiModelConfig primary = model(1L, CHAT_BASE_URL);
         Fixture fixture = new Fixture(plan(primary));
-        fixture.noAuthClient.respond(1L, "select 1 from t", 21);
+        fixture.noAuthClient.respond(1L, "select 1 from t", 21, "chatcmpl-001");
 
         ModelCallResult result = fixture.gateway.chat(command());
 
@@ -63,6 +63,7 @@ class SpringAiModelGatewayImplTest {
         assertEquals(1, result.routeAttempt());
         assertEquals(List.of(1L), fixture.noAuthClient.invokedModelIds);
         assertEquals(1, fixture.billing.invocations.size());
+        assertEquals(List.of("chatcmpl-001"), fixture.billing.providerRequestIds);
 
         PhysicalModelInvocation invocation = fixture.billing.invocations.get(0);
         assertEquals(result.invocationId(), invocation.invocationId());
@@ -225,6 +226,30 @@ class SpringAiModelGatewayImplTest {
         assertTrue(fixture.noAuthClient.invokedModelIds.isEmpty());
     }
 
+    @Test
+    void configurableMaxTokensShouldAlignMaxBillableTokens() {
+        AiModelConfig primary = model(1L, CHAT_BASE_URL);
+        ModelHealthService healthService = new ModelHealthService(Mockito.mock(AiModelConfigRepository.class));
+        FakeNoAuthClient noAuthClient = new FakeNoAuthClient();
+        noAuthClient.respond(1L, "select 1", 100, "req-2048");
+        FakePhysicalBilling billing = new FakePhysicalBilling();
+        SpringAiModelGatewayImpl gateway = new SpringAiModelGatewayImpl(
+                new FixedPlanRouter(plan(primary), healthService),
+                healthService,
+                noAuthClient,
+                new OpenAiEndpointResolver(),
+                billing,
+                2048
+        );
+
+        gateway.chat(command());
+
+        int expectedPromptBytes = command().systemPrompt().getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                + command().userPrompt().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        assertEquals(expectedPromptBytes + 2048, billing.invocations.get(0).maxBillableTokens());
+        assertEquals(List.of("req-2048"), billing.providerRequestIds);
+    }
+
     private static ModelCallCommand command() {
         return new ModelCallCommand(TENANT_ID, "wf-1", "sql-architect", "exec-1", "SQL_ARCHITECT", 1,
                 "系统提示词", "最近一个月销售额");
@@ -326,7 +351,11 @@ class SpringAiModelGatewayImplTest {
         }
 
         private void respond(Long modelId, String content, int tokenCount) {
-            responses.put(modelId, new ModelResponse(content, tokenCount));
+            respond(modelId, content, tokenCount, null);
+        }
+
+        private void respond(Long modelId, String content, int tokenCount, String providerRequestId) {
+            responses.put(modelId, new ModelResponse(content, tokenCount, providerRequestId));
         }
 
         @Override
@@ -349,6 +378,7 @@ class SpringAiModelGatewayImplTest {
     private static final class FakePhysicalBilling implements IPhysicalModelBilling {
 
         private final List<PhysicalModelInvocation> invocations = new ArrayList<>();
+        private final List<String> providerRequestIds = new ArrayList<>();
         private RuntimeException reservationFailure;
         private RuntimeException postInvocationFailure;
 
@@ -360,6 +390,7 @@ class SpringAiModelGatewayImplTest {
                 throw reservationFailure;
             }
             PhysicalModelResponse<T> modelResponse = physicalCall.invoke();
+            providerRequestIds.add(modelResponse.providerRequestId());
             if (postInvocationFailure != null) {
                 throw postInvocationFailure;
             }

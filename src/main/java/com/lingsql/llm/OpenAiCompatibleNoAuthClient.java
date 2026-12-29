@@ -3,7 +3,8 @@ package com.lingsql.llm;
 import com.lingsql.agent.model.AiModelConfig;
 import com.lingsql.common.exception.BizException;
 import com.lingsql.common.exception.ErrorCode;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -21,7 +22,6 @@ import java.util.Map;
  * @date 2026-08-15
  */
 @Component
-@RequiredArgsConstructor
 class OpenAiCompatibleNoAuthClient {
 
     private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(60);
@@ -31,7 +31,25 @@ class OpenAiCompatibleNoAuthClient {
     private final RestClient.Builder restClientBuilder;
     private final OpenAiEndpointResolver endpointResolver;
     private final OpenAiChatResponseParser responseParser;
+    private final int maxTokens;
     private volatile RestClient sharedRestClient;
+
+    OpenAiCompatibleNoAuthClient(RestClient.Builder restClientBuilder,
+                                 OpenAiEndpointResolver endpointResolver,
+                                 OpenAiChatResponseParser responseParser) {
+        this(restClientBuilder, endpointResolver, responseParser, DEFAULT_MAX_TOKENS);
+    }
+
+    @Autowired
+    OpenAiCompatibleNoAuthClient(RestClient.Builder restClientBuilder,
+                                 OpenAiEndpointResolver endpointResolver,
+                                 OpenAiChatResponseParser responseParser,
+                                 @Value("${lingsql.model.max-tokens:512}") int maxTokens) {
+        this.restClientBuilder = restClientBuilder;
+        this.endpointResolver = endpointResolver;
+        this.responseParser = responseParser;
+        this.maxTokens = maxTokens > 0 ? maxTokens : DEFAULT_MAX_TOKENS;
+    }
 
     ModelResponse chat(AiModelConfig modelConfig, String systemPrompt, String userPrompt) {
         if (modelConfig == null || modelConfig.getModelName() == null || modelConfig.getModelName().isBlank()) {
@@ -40,7 +58,7 @@ class OpenAiCompatibleNoAuthClient {
         Map<String, Object> request = Map.of(
                 "model", modelConfig.getModelName().trim(),
                 "temperature", DEFAULT_TEMPERATURE,
-                "max_tokens", DEFAULT_MAX_TOKENS,
+                "max_tokens", maxTokens,
                 "messages", List.of(
                         Map.of("role", "system", "content", systemPrompt),
                         Map.of("role", "user", "content", userPrompt)
@@ -53,7 +71,11 @@ class OpenAiCompatibleNoAuthClient {
                 .retrieve()
                 .body(String.class);
         OpenAiChatResponse parsedResponse = responseParser.parse(response);
-        return new ModelResponse(parsedResponse.content(), parsedResponse.totalTokens());
+        return new ModelResponse(
+                parsedResponse.content(),
+                parsedResponse.totalTokens(),
+                parsedResponse.providerRequestId()
+        );
     }
 
     private RestClient resolveRestClient() {

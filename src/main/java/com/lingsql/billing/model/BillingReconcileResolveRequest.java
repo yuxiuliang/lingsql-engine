@@ -1,5 +1,6 @@
 package com.lingsql.billing.model;
 
+import jakarta.validation.constraints.Size;
 import lombok.Data;
 
 /**
@@ -17,5 +18,6 @@ public class BillingReconcileResolveRequest {
      * @author 余炘洋
      * @date 2026-01-29
      */
+    @Size(max = 500, message = "处理备注长度不能超过500")
     private String note;
 }

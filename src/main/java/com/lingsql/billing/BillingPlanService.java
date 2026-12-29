@@ -12,6 +12,8 @@ import com.lingsql.tenant.repository.TenantRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
@@ -341,9 +343,33 @@ public class BillingPlanService {
             return;
         }
         tenantRepository.saveAll(changedTenants);
-        for (TenantInfo tenant : balanceChangedTenants) {
-            billingBalanceService.resetBalance(tenant.getTenantId(), tenant.getQuotaBalance());
+        if (!balanceChangedTenants.isEmpty()) {
+            List<TenantBalanceSnapshot> snapshots = balanceChangedTenants.stream()
+                    .map(tenant -> new TenantBalanceSnapshot(tenant.getTenantId(), tenant.getQuotaBalance()))
+                    .toList();
+            resetBalancesAfterCommit(snapshots);
         }
+    }
+
+    private void resetBalancesAfterCommit(List<TenantBalanceSnapshot> snapshots) {
+        Runnable action = () -> {
+            for (TenantBalanceSnapshot snapshot : snapshots) {
+                billingBalanceService.resetBalance(snapshot.tenantId(), snapshot.quotaBalance());
+            }
+        };
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            action.run();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                action.run();
+            }
+        });
+    }
+
+    private record TenantBalanceSnapshot(String tenantId, Long quotaBalance) {
     }
 
     /**
@@ -383,6 +409,9 @@ public class BillingPlanService {
     /**
      * 判断余额是否仍跟随套餐默认值。
      *
+     * <p>仅当租户当前余额精确等于更新前的套餐默认值且非负时同步，
+     * 避免已耗尽付费额度的租户（余额为 0 但原套餐默认余额大于 0）在调整套餐默认值时被免费重置余额。</p>
+     *
      * @param tenantQuotaBalance          租户当前余额
      * @param previousDefaultQuotaBalance 更新前默认余额
      * @return 是否允许同步
@@ -390,8 +419,8 @@ public class BillingPlanService {
      * @date 2026-04-10
      */
     private boolean shouldSyncQuotaBalance(Long tenantQuotaBalance, long previousDefaultQuotaBalance) {
-        if (tenantQuotaBalance == null || tenantQuotaBalance <= 0) {
-            return true;
+        if (tenantQuotaBalance == null || tenantQuotaBalance < 0L) {
+            return false;
         }
         return tenantQuotaBalance == previousDefaultQuotaBalance;
     }

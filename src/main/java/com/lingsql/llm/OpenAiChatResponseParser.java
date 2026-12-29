@@ -56,12 +56,22 @@ public class OpenAiChatResponseParser {
             Integer normalizedTokens = totalTokens < 0 || totalTokens > Integer.MAX_VALUE
                     ? null
                     : (int) totalTokens;
-            return new OpenAiChatResponse(content, normalizedTokens);
+            String providerRequestId = extractProviderRequestId(root);
+            return new OpenAiChatResponse(content, normalizedTokens, providerRequestId);
         } catch (BizException exception) {
             throw exception;
         } catch (Exception exception) {
             throw incompatibleResponse(exception);
         }
+    }
+
+    private String extractProviderRequestId(JsonNode root) {
+        JsonNode idNode = root.path("id");
+        if (idNode.isMissingNode() || idNode.isNull() || !idNode.isString()) {
+            return null;
+        }
+        String raw = idNode.stringValue(null);
+        return StringUtils.hasText(raw) ? raw.trim() : null;
     }
 
     private BizException incompatibleResponse(Throwable cause) {

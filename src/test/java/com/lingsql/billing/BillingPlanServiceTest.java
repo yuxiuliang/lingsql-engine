@@ -162,4 +162,82 @@ class BillingPlanServiceTest {
         assertEquals(128L, tenant.getQuotaBalance());
         verify(billingBalanceService, never()).resetBalance(eq("t-002"), any(Long.class));
     }
+
+    @Test
+    void shouldNotRefillExhaustedTenantWhenPaidPlanDefaultQuotaChanges() {
+        BillingPlanRepository planRepository = Mockito.mock(BillingPlanRepository.class);
+        TenantRepository tenantRepository = Mockito.mock(TenantRepository.class);
+        BillingBalanceService billingBalanceService = Mockito.mock(BillingBalanceService.class);
+        BillingPlanService service = new BillingPlanService(planRepository, tenantRepository, billingBalanceService);
+
+        BillingPlan existing = new BillingPlan();
+        existing.setId(12L);
+        existing.setPlanCode("PLAN003");
+        existing.setPlanName("专业版");
+        existing.setStatus(1);
+        existing.setIsDeleted(0);
+        existing.setServiceLevel("PRO");
+        existing.setTenantType("SMB");
+        existing.setDefaultQuotaBalance(10_000L);
+
+        TenantInfo exhaustedTenant = new TenantInfo();
+        exhaustedTenant.setTenantId("t-exhausted");
+        exhaustedTenant.setPlanName("专业版");
+        exhaustedTenant.setQuotaBalance(0L);
+        exhaustedTenant.setServiceLevel("PRO");
+        exhaustedTenant.setTenantType("SMB");
+
+        when(planRepository.findByIdAndIsDeleted(eq(12L), eq(0))).thenReturn(Optional.of(existing));
+        when(planRepository.save(any(BillingPlan.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(tenantRepository.findByPlanNameAndIsDeleted("专业版", 0)).thenReturn(List.of(exhaustedTenant));
+
+        BillingPlanUpdateRequest request = new BillingPlanUpdateRequest();
+        request.setDefaultQuotaBalance(20_000L);
+
+        service.updatePlan(12L, request);
+
+        assertEquals(0L, exhaustedTenant.getQuotaBalance(), "已耗尽付费额度的租户不应在套餐调额时被免费充值");
+        verify(billingBalanceService, never()).resetBalance(eq("t-exhausted"), any(Long.class));
+    }
+
+    @Test
+    void shouldDeferBalanceResetUntilAfterTransactionCommit() {
+        BillingPlanRepository planRepository = Mockito.mock(BillingPlanRepository.class);
+        TenantRepository tenantRepository = Mockito.mock(TenantRepository.class);
+        BillingBalanceService billingBalanceService = Mockito.mock(BillingBalanceService.class);
+        BillingPlanService service = new BillingPlanService(planRepository, tenantRepository, billingBalanceService);
+
+        BillingPlan existing = new BillingPlan();
+        existing.setId(13L);
+        existing.setPlanCode("PLAN004");
+        existing.setPlanName("旗舰版");
+        existing.setStatus(1);
+        existing.setIsDeleted(0);
+        existing.setDefaultQuotaBalance(5_000L);
+
+        TenantInfo untouchedTenant = new TenantInfo();
+        untouchedTenant.setTenantId("t-untouched");
+        untouchedTenant.setPlanName("旗舰版");
+        untouchedTenant.setQuotaBalance(5_000L);
+
+        when(planRepository.findByIdAndIsDeleted(eq(13L), eq(0))).thenReturn(Optional.of(existing));
+        when(planRepository.save(any(BillingPlan.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(tenantRepository.findByPlanNameAndIsDeleted("旗舰版", 0)).thenReturn(List.of(untouchedTenant));
+        when(tenantRepository.saveAll(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        org.springframework.transaction.support.TransactionSynchronizationManager.initSynchronization();
+        try {
+            BillingPlanUpdateRequest request = new BillingPlanUpdateRequest();
+            request.setDefaultQuotaBalance(8_000L);
+
+            service.updatePlan(13L, request);
+
+            verify(billingBalanceService, never()).resetBalance(any(), any());
+            org.springframework.transaction.support.TransactionSynchronizationManager.getSynchronizations()
+                    .forEach(org.springframework.transaction.support.TransactionSynchronization::afterCommit);
+            verify(billingBalanceService).resetBalance("t-untouched", 8_000L);
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
 }

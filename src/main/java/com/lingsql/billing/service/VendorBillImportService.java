@@ -13,8 +13,8 @@ import com.lingsql.common.exception.BizException;
 import com.lingsql.common.exception.ErrorCode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
@@ -102,12 +102,14 @@ public class VendorBillImportService {
     /**
      * 导入供应商账单 CSV。
      *
+     * <p>单行独立持久化，避免并发重复唯一键冲突导致整批合法行回滚；
+     * 数据行数在落库前先行校验，超限或空批次立即失败关闭。</p>
+     *
      * @param csv 受控 CSV 文本
      * @return 导入报告
      * @author 余炘洋
      * @date 2026-10-17
      */
-    @Transactional
     public VendorBillImportReport importCsv(String csv) {
         if (!StringUtils.hasText(csv)) {
             throw new BizException(ErrorCode.INVALID_PARAM, "供应商账单 CSV 内容不能为空");
@@ -115,7 +117,8 @@ public class VendorBillImportService {
         if (csv.length() > MAX_CSV_LENGTH) {
             throw new BizException(ErrorCode.INVALID_PARAM, "供应商账单 CSV 长度超过上限");
         }
-        List<String> lines = List.of(csv.split("\\r\\n|\\r|\\n", -1));
+        String normalizedCsv = stripUtf8Bom(csv);
+        List<String> lines = List.of(normalizedCsv.split("\\r\\n|\\r|\\n", -1));
         int headerLineNumber = -1;
         Header header = null;
         for (int i = 0; i < lines.size(); i++) {
@@ -123,12 +126,23 @@ public class VendorBillImportService {
             if (isSkippable(line)) {
                 continue;
             }
-            header = parseHeader(splitCsvLine(line).values());
+            SplitLine headerSplit = splitCsvLine(line);
+            if (headerSplit.malformed()) {
+                throw new BizException(ErrorCode.INVALID_PARAM, "供应商账单 CSV 表头引号未闭合");
+            }
+            header = parseHeader(headerSplit.values());
             headerLineNumber = i + 1;
             break;
         }
         if (header == null) {
             throw new BizException(ErrorCode.INVALID_PARAM, "供应商账单 CSV 缺少表头行");
+        }
+        int expectedDataRows = countDataRows(lines, headerLineNumber);
+        if (expectedDataRows == 0) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "供应商账单 CSV 不包含数据行");
+        }
+        if (expectedDataRows > MAX_ROWS) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "供应商账单数据行数超过单次导入上限");
         }
         List<VendorBillImportRow> reportRows = new ArrayList<>();
         Map<String, Integer> matchSummary = new LinkedHashMap<>();
@@ -144,9 +158,6 @@ public class VendorBillImportService {
                 continue;
             }
             totalRows++;
-            if (totalRows > MAX_ROWS) {
-                throw new BizException(ErrorCode.INVALID_PARAM, "供应商账单数据行数超过单次导入上限");
-            }
             int lineNumber = i + 1;
             SplitLine splitLine = splitCsvLine(line);
             if (splitLine.malformed()) {
@@ -171,19 +182,42 @@ public class VendorBillImportService {
                 continue;
             }
             VendorBillEvent event = toEvent(parsedRow, now);
-            applyMatchState(event, now);
-            repository.save(event);
+            String matchMessage = applyMatchState(event, now);
+            try {
+                repository.save(event);
+            } catch (DataIntegrityViolationException ex) {
+                log.warn("供应商账单并发重复导入，已按重复行处理: provider={}, externalBillId={}",
+                        parsedRow.providerName(), parsedRow.externalBillId());
+                duplicateCount++;
+                addReportRow(reportRows, new VendorBillImportRow(lineNumber, parsedRow.externalBillId(),
+                        OUTCOME_DUPLICATE, null, "同一供应商与外部账单标识已导入"));
+                continue;
+            }
             importedCount++;
             matchSummary.merge(event.getMatchState(), 1, Integer::sum);
             addReportRow(reportRows, new VendorBillImportRow(lineNumber, event.getExternalBillId(),
-                    OUTCOME_IMPORTED, event.getMatchState(), VendorBillMatchState.valueOf(event.getMatchState()).getDescription()));
-        }
-        if (totalRows == 0) {
-            throw new BizException(ErrorCode.INVALID_PARAM, "供应商账单 CSV 不包含数据行");
+                    OUTCOME_IMPORTED, event.getMatchState(), matchMessage));
         }
         log.info("供应商账单导入完成: 数据行={} 导入={} 重复={} 拒绝={}", totalRows, importedCount, duplicateCount, rejectedCount);
         return new VendorBillImportReport(VendorBillEvidenceDigest.sha256Hex(csv), totalRows, importedCount,
                 duplicateCount, rejectedCount, matchSummary, reportRows);
+    }
+
+    private String stripUtf8Bom(String csv) {
+        if (csv != null && !csv.isEmpty() && csv.charAt(0) == '\uFEFF') {
+            return csv.substring(1);
+        }
+        return csv;
+    }
+
+    private int countDataRows(List<String> lines, int startIndex) {
+        int count = 0;
+        for (int i = startIndex; i < lines.size(); i++) {
+            if (!isSkippable(lines.get(i))) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private void addReportRow(List<VendorBillImportRow> rows, VendorBillImportRow row) {
@@ -211,15 +245,17 @@ public class VendorBillImportService {
     }
 
     /**
-     * 按供应商请求标识匹配物理调用并固化匹配状态。
+     * 按供应商请求标识匹配物理调用并固化匹配状态，同时校验租户与供应商归属一致。
      *
      * @param event 待匹配账单
      * @param now   匹配时间
+     * @return 面向导入报告的匹配结果说明
      * @author 余炘洋
      * @date 2026-10-17
      */
-    private void applyMatchState(VendorBillEvent event, LocalDateTime now) {
+    private String applyMatchState(VendorBillEvent event, LocalDateTime now) {
         VendorBillMatchState state;
+        String detailMessage = null;
         if (!StringUtils.hasText(event.getProviderRequestId())) {
             state = VendorBillMatchState.NO_REFERENCE;
         } else {
@@ -230,22 +266,37 @@ public class VendorBillImportService {
             } else {
                 BillingInvocationEntity invocation = optional.get();
                 event.setMatchedInvocationId(invocation.getInvocationId());
-                BillingInvocationState invocationState = parseInvocationState(invocation.getState());
-                if (invocationState == null) {
-                    state = VendorBillMatchState.NOT_FOUND;
+                if (!matchesTenantAndProvider(event, invocation)) {
+                    state = VendorBillMatchState.CONFLICT;
+                    detailMessage = "物理调用归属租户或供应商与账单不一致，需人工核对";
                 } else {
-                    state = switch (invocationState) {
-                        case RESERVED, DISPATCHED -> VendorBillMatchState.PENDING;
-                        case UNKNOWN -> VendorBillMatchState.UNKNOWN;
-                        case SETTLED -> isConsistent(event, invocation)
-                                ? VendorBillMatchState.MATCHED : VendorBillMatchState.MISMATCH;
-                        case CANCELLED -> VendorBillMatchState.CONFLICT;
-                    };
+                    BillingInvocationState invocationState = parseInvocationState(invocation.getState());
+                    if (invocationState == null) {
+                        state = VendorBillMatchState.NOT_FOUND;
+                    } else {
+                        state = switch (invocationState) {
+                            case RESERVED, DISPATCHED -> VendorBillMatchState.PENDING;
+                            case UNKNOWN -> VendorBillMatchState.UNKNOWN;
+                            case SETTLED -> isConsistent(event, invocation)
+                                    ? VendorBillMatchState.MATCHED : VendorBillMatchState.MISMATCH;
+                            case CANCELLED -> VendorBillMatchState.CONFLICT;
+                        };
+                    }
                 }
             }
         }
         event.setMatchState(state.name());
         event.setMatchTime(now);
+        return detailMessage != null ? detailMessage : state.getDescription();
+    }
+
+    private boolean matchesTenantAndProvider(VendorBillEvent event, BillingInvocationEntity invocation) {
+        if (!StringUtils.hasText(invocation.getTenantId())
+                || !invocation.getTenantId().trim().equalsIgnoreCase(event.getTenantId())) {
+            return false;
+        }
+        return StringUtils.hasText(invocation.getProviderName())
+                && invocation.getProviderName().trim().equalsIgnoreCase(event.getProviderName());
     }
 
     private boolean isConsistent(VendorBillEvent event, BillingInvocationEntity invocation) {

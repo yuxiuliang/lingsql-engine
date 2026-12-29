@@ -122,10 +122,8 @@ public class PhysicalBillingResolutionImpl implements IPhysicalBillingResolution
                                                         ValidatedCommand command,
                                                         LocalDateTime now) {
         long refundAmount = invocation.getReservedAmount();
-        // 调用失败进入 UNKNOWN 时已经退过一次款（账本行 seq=2）。此处若再退一次：
-        //   ① 客户被退两次钱（资金正确性问题）；
-        //   ② 账本唯一键 (tenant_id, request_id, event_seq, model_name) 冲突，裁决必然失败。
-        // 因此已有退款行时只收口状态，不再动钱、不再写账本。
+        // 仅当账本中尚未写入真实退款/取消事件（event_type=1 且 event_name IN ('REFUND','CANCEL')）时执行退款与 CANCEL 记账，
+        // 防止重复退款；若存在历史已退款记录，则只收口状态，不再动钱。
         if (!ledgerRepository.hasRefundEvent(invocation.getInvocationId())) {
             refund(invocation, refundAmount, now);
             ledgerRepository.appendCancel(invocation, now);

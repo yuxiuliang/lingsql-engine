@@ -32,6 +32,24 @@ public class BillingLedgerEvent {
     private Long id;
 
     /**
+     * 物理模型调用ID（仅逐物理调用账本事件写入，历史请求级事件为 NULL）。
+     *
+     * @author 余炘洋
+     * @date 2026-08-15
+     */
+    @Column(name = "invocation_id")
+    private String invocationId;
+
+    /**
+     * 事件名称（RESERVE/REFUND/CLOSE/CANCEL）。
+     *
+     * @author 余炘洋
+     * @date 2026-08-15
+     */
+    @Column(name = "event_name")
+    private String eventName;
+
+    /**
      * 请求ID。
      *
      * @author 余炘洋

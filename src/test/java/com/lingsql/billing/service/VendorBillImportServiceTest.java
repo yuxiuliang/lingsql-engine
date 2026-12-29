@@ -13,6 +13,7 @@ import com.lingsql.common.exception.BizException;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
+import org.springframework.dao.DataIntegrityViolationException;
 
 import java.util.List;
 import java.util.Optional;
@@ -312,9 +313,74 @@ class VendorBillImportServiceTest {
         verify(invocationRepository, never()).findFirstByProviderRequestId(anyString());
     }
 
+    @Test
+    void shouldAcceptUtf8BomHeaderAndPreserveOriginalCsvDigest() {
+        when(invocationRepository.findFirstByProviderRequestId("req-bom"))
+                .thenReturn(Optional.of(invocation(BillingInvocationState.SETTLED, 120L, 32)));
+        String csvWithBom = "\uFEFF" + HEADER + "\n"
+                + "demo_sales,openai,bill-bom,120,CNY,BILLED,req-bom,32\n";
+
+        VendorBillImportReport report = service.importCsv(csvWithBom);
+
+        assertEquals(1, report.importedCount());
+        assertEquals(1, report.matchSummary().get(VendorBillMatchState.MATCHED.name()));
+        assertEquals(VendorBillEvidenceDigest.sha256Hex(csvWithBom), report.csvSha256());
+    }
+
+    @Test
+    void shouldRejectMalformedHeaderQuote() {
+        BizException ex = assertThrows(BizException.class,
+                () -> service.importCsv("\"tenantId,providerName,externalBillId,amountMinor,currency,status\n"
+                        + "demo_sales,openai,bill-20,120,CNY,BILLED\n"));
+
+        assertTrue(ex.getMessage().contains("表头引号未闭合"));
+    }
+
+    @Test
+    void shouldMarkConflictWhenInvocationTenantOrProviderDiffers() {
+        BillingInvocationEntity otherTenantInvocation = invocation(BillingInvocationState.SETTLED, 120L, 32);
+        otherTenantInvocation.setTenantId("other_tenant");
+        when(invocationRepository.findFirstByProviderRequestId("req-cross-tenant"))
+                .thenReturn(Optional.of(otherTenantInvocation));
+
+        BillingInvocationEntity otherProviderInvocation = invocation(BillingInvocationState.SETTLED, 120L, 32);
+        otherProviderInvocation.setProviderName("anthropic");
+        when(invocationRepository.findFirstByProviderRequestId("req-cross-provider"))
+                .thenReturn(Optional.of(otherProviderInvocation));
+
+        VendorBillImportReport report = service.importCsv(HEADER + "\n"
+                + "demo_sales,openai,bill-21,120,CNY,BILLED,req-cross-tenant,32\n"
+                + "demo_sales,openai,bill-22,120,CNY,BILLED,req-cross-provider,32\n");
+
+        assertEquals(2, report.importedCount());
+        assertEquals(2, report.matchSummary().get(VendorBillMatchState.CONFLICT.name()));
+        assertEquals(VendorBillMatchState.CONFLICT.name(), report.rows().get(0).matchState());
+        assertEquals(VendorBillMatchState.CONFLICT.name(), report.rows().get(1).matchState());
+        assertTrue(report.rows().get(0).message().contains("租户或供应商"));
+    }
+
+    @Test
+    void shouldHandleConcurrentDuplicateUniqueKeyWithoutAbortingBatch() {
+        when(repository.save(any(VendorBillEvent.class)))
+                .thenThrow(new DataIntegrityViolationException("uk_vendor_bill_external"))
+                .thenAnswer(inv -> inv.getArgument(0));
+
+        VendorBillImportReport report = service.importCsv(HEADER + "\n"
+                + "demo_sales,openai,bill-race-1,120,CNY,BILLED,,\n"
+                + "demo_sales,openai,bill-race-2,120,CNY,BILLED,,\n");
+
+        assertEquals(2, report.totalRows());
+        assertEquals(1, report.duplicateCount());
+        assertEquals(1, report.importedCount());
+        assertEquals(VendorBillImportService.OUTCOME_DUPLICATE, report.rows().get(0).outcome());
+        assertEquals(VendorBillImportService.OUTCOME_IMPORTED, report.rows().get(1).outcome());
+    }
+
     private BillingInvocationEntity invocation(BillingInvocationState state, Long actualAmount, Integer actualTokens) {
         BillingInvocationEntity entity = new BillingInvocationEntity();
         entity.setInvocationId("inv-1");
+        entity.setTenantId("demo_sales");
+        entity.setProviderName("openai");
         entity.setState(state.name());
         entity.setActualAmount(actualAmount);
         entity.setActualTokens(actualTokens);

@@ -122,16 +122,30 @@ public class PhysicalModelBillingImpl implements IPhysicalModelBilling {
                 BillingInvocationState.RESERVED.name(),
                 reservedCutoff,
                 org.springframework.data.domain.PageRequest.of(0, batchSize)
-        ).forEach(entity -> cancelReserved(entity.getInvocationId()));
+        ).forEach(entity -> {
+            try {
+                cancelReserved(entity.getInvocationId());
+            } catch (RuntimeException ex) {
+                log.error("恢复超时 RESERVED 物理调用失败，已跳过继续处理后续记录: invocationId={}, tenantId={}",
+                        entity.getInvocationId(), entity.getTenantId(), ex);
+            }
+        });
         invocationRepository.findByStateAndDispatchedAtBeforeOrderByIdAsc(
                 BillingInvocationState.DISPATCHED.name(),
                 dispatchedCutoff,
                 org.springframework.data.domain.PageRequest.of(0, batchSize)
-        ).forEach(entity -> markUnknown(
-                entity.getInvocationId(),
-                "DISPATCH_TIMEOUT",
-                "物理模型调用超过确认时限"
-        ));
+        ).forEach(entity -> {
+            try {
+                markUnknown(
+                        entity.getInvocationId(),
+                        "DISPATCH_TIMEOUT",
+                        "物理模型调用超过确认时限"
+                );
+            } catch (RuntimeException ex) {
+                log.error("恢复超时 DISPATCHED 物理调用失败，已跳过继续处理后续记录: invocationId={}, tenantId={}",
+                        entity.getInvocationId(), entity.getTenantId(), ex);
+            }
+        });
     }
 
     private BillingInvocationEntity reserve(PhysicalModelInvocation invocation) {

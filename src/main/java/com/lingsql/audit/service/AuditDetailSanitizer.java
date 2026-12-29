@@ -5,6 +5,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
@@ -33,7 +34,7 @@ public class AuditDetailSanitizer {
     );
     private static final Pattern BEARER_PATTERN = Pattern.compile("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+");
     private static final Pattern KEY_VALUE_PATTERN = Pattern.compile(
-            "(?i)(password|passwd|pwd|token|secret|api[_-]?key|authorization)\\s*[:=]\\s*[^,;\\s]+"
+            "(?i)(password|passwd|pwd|token|secret|api[_-]?key|authorization)\\s*[:=]\\s*[^,;\\s&]+"
     );
 
     private final ObjectMapper objectMapper;
@@ -80,20 +81,39 @@ public class AuditDetailSanitizer {
         }
         if (node.isObject() && node instanceof ObjectNode objectNode) {
             List<String> maskedFields = new ArrayList<>();
+            List<Map.Entry<String, String>> sanitizedStrings = new ArrayList<>();
             Iterator<Map.Entry<String, JsonNode>> fields = objectNode.properties().iterator();
             while (fields.hasNext()) {
                 Map.Entry<String, JsonNode> entry = fields.next();
                 if (isSensitiveField(entry.getKey())) {
                     maskedFields.add(entry.getKey());
+                } else if (entry.getValue() != null && entry.getValue().isString()) {
+                    String raw = entry.getValue().stringValue(null);
+                    String sanitized = sanitizeText(raw);
+                    if (raw != null && !raw.equals(sanitized)) {
+                        sanitizedStrings.add(Map.entry(entry.getKey(), sanitized));
+                    }
                 } else {
                     maskSensitiveFields(entry.getValue());
                 }
             }
             maskedFields.forEach(field -> objectNode.put(field, REDACTED_VALUE));
+            sanitizedStrings.forEach(entry -> objectNode.put(entry.getKey(), entry.getValue()));
             return;
         }
-        if (node.isArray()) {
-            node.forEach(this::maskSensitiveFields);
+        if (node.isArray() && node instanceof ArrayNode arrayNode) {
+            for (int i = 0; i < arrayNode.size(); i++) {
+                JsonNode element = arrayNode.get(i);
+                if (element != null && element.isString()) {
+                    String raw = element.stringValue(null);
+                    String sanitized = sanitizeText(raw);
+                    if (raw != null && !raw.equals(sanitized)) {
+                        arrayNode.set(i, sanitized);
+                    }
+                } else {
+                    maskSensitiveFields(element);
+                }
+            }
         }
     }
 

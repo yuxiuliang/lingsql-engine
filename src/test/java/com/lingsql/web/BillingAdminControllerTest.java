@@ -15,6 +15,9 @@ import com.lingsql.billing.invocation.PhysicalBillingResolutionType;
 import com.lingsql.billing.model.BillingInvocationResolutionRequest;
 import com.lingsql.billing.model.BillingUnknownInvocationQuery;
 import com.lingsql.billing.model.BillingUnknownInvocationView;
+import com.lingsql.billing.model.BillingReconcileLogView;
+import com.lingsql.billing.model.BillingReconcileResolveRequest;
+import com.lingsql.billing.model.TenantBillingOverrideRequest;
 import com.lingsql.billing.model.VendorBillEventView;
 import com.lingsql.billing.model.VendorBillImportAudit;
 import com.lingsql.billing.model.VendorBillImportReport;
@@ -22,9 +25,13 @@ import com.lingsql.billing.model.VendorBillImportRequest;
 import com.lingsql.billing.model.VendorBillQuery;
 import com.lingsql.billing.service.VendorBillImportService;
 import com.lingsql.billing.service.VendorBillQueryService;
+import com.lingsql.common.exception.BizException;
+import com.lingsql.common.exception.ErrorCode;
 import com.lingsql.common.result.ApiResponse;
 import com.lingsql.common.result.PageResult;
 import com.lingsql.rbac.security.RbacUserSession;
+import jakarta.validation.Validation;
+import jakarta.validation.Validator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -32,6 +39,7 @@ import org.mockito.Mockito;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -42,6 +50,8 @@ import java.util.function.Supplier;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -229,6 +239,64 @@ class BillingAdminControllerTest {
         assertEquals("a".repeat(64), captor.getValue().evidenceHash());
         assertEquals("req-1", captor.getValue().providerRequestId());
         assertEquals(32, captor.getValue().actualTokens());
+    }
+
+    @Test
+    void getOverrideShouldPropagateNotFoundBizException() {
+        bindSession("sys_tenant", List.of("SYS_ADMIN"));
+        when(billingAdminService.getOverride("t_missing"))
+                .thenThrow(new BizException(ErrorCode.NOT_FOUND, "租户覆盖不存在"));
+
+        BizException ex = assertThrows(BizException.class, () -> controller.getOverride("t_missing"));
+        assertEquals(ErrorCode.NOT_FOUND, ex.getErrorCode());
+    }
+
+    @Test
+    void activatePolicyAndResolveReconcileLogShouldUseStructuredAuditDetail() {
+        bindSession("sys_tenant", List.of("SYS_ADMIN"));
+        when(auditOperationExecutor.execute(anyString(), anyString(), any(), any(), any()))
+                .thenAnswer(invocation -> ApiResponse.success(((Supplier<?>) invocation.getArgument(4)).get()));
+        BillingReconcileLogView view = new BillingReconcileLogView();
+        view.setId(88L);
+        when(billingReconcileLogService.resolve(88L, 1L, "已核对")).thenReturn(view);
+
+        controller.activatePolicy(7L, null);
+        verify(auditOperationExecutor).execute(
+                eq("BILLING_POLICY_ACTIVATE"),
+                eq("BILLING_POLICY"),
+                eq(Map.of("id", 7L)),
+                any(),
+                any()
+        );
+
+        BillingReconcileResolveRequest resolveRequest = new BillingReconcileResolveRequest();
+        resolveRequest.setNote("已核对");
+        ApiResponse<BillingReconcileLogView> response = controller.resolveReconcileLog(88L, resolveRequest, null);
+        assertEquals(200, response.getCode());
+        assertSame(view, response.getData());
+        verify(auditOperationExecutor).execute(
+                eq("BILLING_RECONCILE_RESOLVE"),
+                eq("BILLING_RECONCILE_LOG"),
+                eq(Map.of("id", 88L, "note", "已核对")),
+                any(),
+                any()
+        );
+    }
+
+    @Test
+    void billingRequestDtosShouldEnforceBeanValidationConstraints() {
+        try (var factory = Validation.buildDefaultValidatorFactory()) {
+            Validator validator = factory.getValidator();
+
+            TenantBillingOverrideRequest badOverride = new TenantBillingOverrideRequest();
+            badOverride.setPriceMultiplier(BigDecimal.ZERO);
+            badOverride.setStatus(9);
+            assertFalse(validator.validate(badOverride).isEmpty());
+
+            BillingInvocationResolutionRequest badResolution = new BillingInvocationResolutionRequest(
+                    "not-sha256", "", null, -1);
+            assertTrue(validator.validate(badResolution).size() >= 4);
+        }
     }
 
     private void mockAuditExecuteCommittedResult() {

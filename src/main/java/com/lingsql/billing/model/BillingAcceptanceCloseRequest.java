@@ -1,5 +1,8 @@
 package com.lingsql.billing.model;
 
+import jakarta.validation.constraints.NotEmpty;
+import jakarta.validation.constraints.Size;
+
 import java.util.List;
 
 /**
@@ -9,5 +12,9 @@ import java.util.List;
  * @author 余炘洋
  * @date 2026-08-15
  */
-public record BillingAcceptanceCloseRequest(List<String> requestIds) {
+public record BillingAcceptanceCloseRequest(
+        @NotEmpty(message = "请求ID列表不能为空")
+        @Size(max = 100, message = "单次验收最多包含100个请求ID")
+        List<String> requestIds
+) {
 }

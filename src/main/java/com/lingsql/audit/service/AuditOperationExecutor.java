@@ -1,16 +1,19 @@
 package com.lingsql.audit.service;
 
 import com.lingsql.audit.model.AuditLogCommand;
+import com.lingsql.billing.invocation.PhysicalBillingException;
 import com.lingsql.common.exception.BizException;
 import com.lingsql.common.exception.ErrorCode;
 import com.lingsql.common.result.ApiResponse;
+import com.lingsql.config.LingSqlProperties;
+import com.lingsql.rbac.security.RateLimitClientIpResolver;
 import com.lingsql.rbac.security.RbacSecurityUtils;
 import com.lingsql.rbac.security.RbacUserSession;
 import jakarta.servlet.http.HttpServletRequest;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
-import org.springframework.util.StringUtils;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.function.Function;
@@ -24,15 +27,29 @@ import java.util.function.Supplier;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class AuditOperationExecutor {
-
-    private static final String HEADER_X_FORWARDED_FOR = "X-Forwarded-For";
-    private static final String HEADER_X_REAL_IP = "X-Real-IP";
 
     private final ObjectMapper objectMapper;
     private final AuditDeliveryService auditDeliveryService;
     private final AuditDeliveryPublisher auditDeliveryPublisher;
+    private final LingSqlProperties properties;
+
+    public AuditOperationExecutor(ObjectMapper objectMapper,
+                                  AuditDeliveryService auditDeliveryService,
+                                  AuditDeliveryPublisher auditDeliveryPublisher) {
+        this(objectMapper, auditDeliveryService, auditDeliveryPublisher, null);
+    }
+
+    @Autowired
+    public AuditOperationExecutor(ObjectMapper objectMapper,
+                                  AuditDeliveryService auditDeliveryService,
+                                  AuditDeliveryPublisher auditDeliveryPublisher,
+                                  LingSqlProperties properties) {
+        this.objectMapper = objectMapper;
+        this.auditDeliveryService = auditDeliveryService;
+        this.auditDeliveryPublisher = auditDeliveryPublisher;
+        this.properties = properties;
+    }
 
     public <T> ApiResponse<T> execute(String action, String resource, Object request, HttpServletRequest http, Supplier<T> supplier) {
         return executeInternal(action, resource, request, http, supplier, result -> request, false);
@@ -91,7 +108,13 @@ public class AuditOperationExecutor {
         T result;
         try {
             result = supplier.get();
+        } catch (PhysicalBillingException ex) {
+            finalizeFailure(eventId, request, ex);
+            throw ex;
         } catch (BizException ex) {
+            finalizeFailure(eventId, request, ex);
+            throw ex;
+        } catch (AccessDeniedException ex) {
             finalizeFailure(eventId, request, ex);
             throw ex;
         } catch (AuditPersistenceException ex) {
@@ -185,18 +208,10 @@ public class AuditOperationExecutor {
         if (http == null) {
             return null;
         }
-        String forwarded = http.getHeader(HEADER_X_FORWARDED_FOR);
-        if (StringUtils.hasText(forwarded)) {
-            String[] parts = forwarded.split(",");
-            if (parts.length > 0 && StringUtils.hasText(parts[0])) {
-                return parts[0].trim();
-            }
-        }
-        String realIp = http.getHeader(HEADER_X_REAL_IP);
-        if (StringUtils.hasText(realIp)) {
-            return realIp.trim();
-        }
-        return http.getRemoteAddr();
+        LingSqlProperties.Security.RateLimit rateLimit = properties == null || properties.getSecurity() == null
+                ? null
+                : properties.getSecurity().getRateLimit();
+        return RateLimitClientIpResolver.resolve(http, rateLimit);
     }
 
     private String resolveUserAgent(HttpServletRequest http) {
