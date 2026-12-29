@@ -2,6 +2,7 @@ package com.lingsql.chat.model;
 
 import com.lingsql.common.validation.ChatQuestionLength;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import lombok.Data;
 
 /**
@@ -28,6 +29,7 @@ public class ChatRequest {
      * @author 余炘洋
      * @date 2026-04-10
      */
+    @Size(max = 64, message = "会话标识长度不能超过64个字符")
     private String conversationId;
 
     /**

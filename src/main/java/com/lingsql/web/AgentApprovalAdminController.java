@@ -60,7 +60,12 @@ public class AgentApprovalAdminController {
         if (!isSysAdmin()) {
             return ApiResponse.forbidden("无权限访问");
         }
-        return ApiResponse.success(approvalService.list(tenantId, status).stream().map(this::toView).toList());
+        List<AgentApprovalNode> nodes = approvalService.list(tenantId, status);
+        List<AgentApprovalView> views = approvalService.toViews(nodes);
+        if (views == null || (views.isEmpty() && nodes != null && !nodes.isEmpty())) {
+            views = nodes.stream().map(this::fallbackView).toList();
+        }
+        return ApiResponse.success(views);
     }
 
     /**
@@ -135,6 +140,12 @@ public class AgentApprovalAdminController {
     }
 
     private AgentApprovalView toView(AgentApprovalNode node) {
+        AgentApprovalView enriched = approvalService.toView(node);
+        return enriched != null ? enriched : fallbackView(node);
+    }
+
+    private AgentApprovalView fallbackView(AgentApprovalNode node) {
+        boolean resumed = com.lingsql.agent.orchestration.AgentRunStage.RESUME_COMPLETED.name().equals(node.getStage());
         return new AgentApprovalView(
                 node.getId(),
                 node.getTenantId(),
@@ -144,7 +155,10 @@ public class AgentApprovalAdminController {
                 node.getApproverId(),
                 node.getComment(),
                 node.getCreatedAt(),
-                node.getDecidedAt()
+                node.getDecidedAt(),
+                null,
+                resumed,
+                null
         );
     }
 

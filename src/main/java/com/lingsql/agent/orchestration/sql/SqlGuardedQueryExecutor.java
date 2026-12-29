@@ -1,11 +1,16 @@
 package com.lingsql.agent.orchestration.sql;
 
+import com.lingsql.common.exception.BizException;
+import com.lingsql.common.exception.ErrorCode;
+import com.lingsql.context.SessionInfo;
+import com.lingsql.context.TenantContext;
 import com.lingsql.datasource.model.TenantDbConfig;
 import com.lingsql.security.SqlRewriter;
 import com.lingsql.security.SqlSecurityChecker;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 import java.util.List;
 import java.util.Map;
@@ -62,6 +67,9 @@ public class SqlGuardedQueryExecutor {
     /**
      * 执行安全查询并按事实时序发送阶段事件。
      *
+     * <p>JDBC 执行前强制将 {@link TenantContext} 绑定至参数 {@code tenantId} 并隔离用户/会话上下文，
+     * 避免审批续跑或后台任务因线程上下文缺失/错位而路由至系统控制库或其他租户库，执行后精确还原原上下文。</p>
+     *
      * @param candidateSql 候选 SQL
      * @param config 租户数据源配置
      * @param tenantId 租户标识
@@ -78,10 +86,14 @@ public class SqlGuardedQueryExecutor {
     ) {
         long auditStart = System.currentTimeMillis();
         ApprovedSql approvedSql;
+        String normalizedTenantId = tenantId == null ? null : tenantId.trim();
         try {
-            sqlSecurityChecker.checkCandidate(candidateSql.value(), config, tenantId);
-            String rewrittenSql = sqlRewriter.rewrite(candidateSql.value(), config, tenantId);
-            sqlSecurityChecker.check(rewrittenSql, config, tenantId);
+            if (!StringUtils.hasText(normalizedTenantId)) {
+                throw new BizException(ErrorCode.SECURITY_TENANT_SCOPE_BLOCKED, "安全查询必须显式携带租户标识");
+            }
+            sqlSecurityChecker.checkCandidate(candidateSql.value(), config, normalizedTenantId);
+            String rewrittenSql = sqlRewriter.rewrite(candidateSql.value(), config, normalizedTenantId);
+            sqlSecurityChecker.check(rewrittenSql, config, normalizedTenantId);
             approvedSql = new ApprovedSql(rewrittenSql);
         } catch (Exception exception) {
             throw new GuardedQueryException(
@@ -96,6 +108,10 @@ public class SqlGuardedQueryExecutor {
         sink.onAuditApproved(approvedSql.value(), auditDurationMs);
         sink.onQueryStarted(approvedSql.value());
         long queryStart = System.currentTimeMillis();
+        SessionInfo previousSession = TenantContext.getSessionInfo();
+        String previousConversationId = TenantContext.getConversationId();
+        TenantContext.clear();
+        TenantContext.setSessionInfo(new SessionInfo(normalizedTenantId, null));
         try {
             List<Map<String, Object>> data = jdbcTemplate.queryForList(approvedSql.value());
             return new GuardedQueryResult(
@@ -111,6 +127,24 @@ public class SqlGuardedQueryExecutor {
                     auditDurationMs,
                     exception
             );
+        } finally {
+            restoreTenantContext(previousSession, previousConversationId);
+        }
+    }
+
+    /**
+     * 精确还原执行前的线程上下文，防止跨请求或异步线程泄漏租户/会话信息。
+     *
+     * @param previousSession 原会话信息
+     * @param previousConversationId 原对话标识
+     */
+    private void restoreTenantContext(SessionInfo previousSession, String previousConversationId) {
+        TenantContext.clear();
+        if (previousSession != null) {
+            TenantContext.setSessionInfo(previousSession);
+        }
+        if (StringUtils.hasText(previousConversationId)) {
+            TenantContext.setConversationId(previousConversationId);
         }
     }
 }

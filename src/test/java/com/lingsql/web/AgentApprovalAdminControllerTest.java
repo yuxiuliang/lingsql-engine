@@ -57,7 +57,13 @@ class AgentApprovalAdminControllerTest {
     @Test
     void listShouldReturnApprovalNodesForSysAdmin() {
         bindSession("tenant-a", List.of("SYS_ADMIN"));
-        when(approvalService.list("tenant-a", "PENDING")).thenReturn(List.of(node()));
+        AgentApprovalNode pending = node();
+        LocalDateTime resumedAt = LocalDateTime.of(2026, 10, 26, 12, 0);
+        when(approvalService.list("tenant-a", "PENDING")).thenReturn(List.of(pending));
+        when(approvalService.toViews(List.of(pending))).thenReturn(List.of(new AgentApprovalView(
+                11L, "tenant-a", "exec-1", "APPROVAL_REQUESTED", AgentApprovalService.STATUS_PENDING,
+                null, null, pending.getCreatedAt(), null, "查询昨日销售额", true, resumedAt
+        )));
 
         ApiResponse<List<AgentApprovalView>> response = controller.list("tenant-a", "PENDING");
 
@@ -66,6 +72,9 @@ class AgentApprovalAdminControllerTest {
         assertEquals(1, response.getData().size());
         assertEquals("exec-1", response.getData().getFirst().executionId());
         assertEquals("APPROVAL_REQUESTED", response.getData().getFirst().stage());
+        assertEquals("查询昨日销售额", response.getData().getFirst().questionSummary());
+        assertEquals(true, response.getData().getFirst().resumed());
+        assertEquals(resumedAt, response.getData().getFirst().resumedAt());
     }
 
     @Test

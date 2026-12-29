@@ -77,6 +77,35 @@ public class ChatHistoryService {
             List<Map<String, Object>> data,
             List<ChatTraceStep> trace
     ) {
+        return saveHistory(tenantId, userId, conversationId, question, answer, sqlText, data, trace, null);
+    }
+
+    /**
+     * 保存历史记录（支持持久化服务端受控图表配置）。
+     *
+     * @param tenantId       租户标识
+     * @param userId         用户标识
+     * @param conversationId 会话标识
+     * @param question       问题
+     * @param answer         答复
+     * @param sqlText        SQL 文本
+     * @param data           原始数据
+     * @param trace          公开执行轨迹
+     * @param chartOption    服务端图表配置（可空）
+     * @return 保存后的记录
+     */
+    @Transactional
+    public ChatHistory saveHistory(
+            String tenantId,
+            Long userId,
+            String conversationId,
+            String question,
+            String answer,
+            String sqlText,
+            List<Map<String, Object>> data,
+            List<ChatTraceStep> trace,
+            Map<String, Object> chartOption
+    ) {
         ChatHistory history = new ChatHistory();
         history.setTenantId(tenantId);
         history.setUserId(userId);
@@ -87,7 +116,7 @@ public class ChatHistoryService {
         history.setSqlText(sqlText);
         history.setStatus(sqlText != null && sqlText.startsWith("ERROR:") ? 0 : 1);
         history.setCreateTime(LocalDateTime.now());
-        history.setDataJson(chatHistoryPayloadCodec.encode(data, trace));
+        history.setDataJson(chatHistoryPayloadCodec.encode(data, trace, chartOption));
         ChatHistory saved = chatHistoryRepository.save(history);
         evictListCache(tenantId, userId);
         evictConversationDetailCache(tenantId, userId, saved);
@@ -171,9 +200,12 @@ public class ChatHistoryService {
         if (question == null || question.isBlank()) {
             throw new BizException(ErrorCode.INVALID_PARAM, "标题不能为空");
         }
+        String title = question.trim();
+        if (title.length() > 255) {
+            throw new BizException(ErrorCode.INVALID_PARAM, "标题长度不能超过255个字符");
+        }
         ChatHistory history = chatHistoryRepository.findByIdAndTenantIdAndUserId(id, tenantId, userId)
                 .orElseThrow(() -> new BizException(ErrorCode.NOT_FOUND, "历史记录不存在"));
-        String title = question.trim();
         if (StringUtils.hasText(history.getConversationId())) {
             chatHistoryRepository.updateConversationTitle(tenantId, userId, history.getConversationId(), title);
         } else {
@@ -310,6 +342,7 @@ public class ChatHistoryService {
         view.setSql(history.getSqlText());
         view.setData(chatHistoryPayloadCodec.decodeData(history.getDataJson()));
         view.setTrace(chatHistoryPayloadCodec.decodeTrace(history.getDataJson()));
+        view.setChartOption(chatHistoryPayloadCodec.decodeChartOption(history.getDataJson()));
         view.setCreateTime(history.getCreateTime());
         view.setMessages(buildMessages(List.of(history)));
         return view;
@@ -325,6 +358,7 @@ public class ChatHistoryService {
         view.setSql(latest.getSqlText());
         view.setData(chatHistoryPayloadCodec.decodeData(latest.getDataJson()));
         view.setTrace(chatHistoryPayloadCodec.decodeTrace(latest.getDataJson()));
+        view.setChartOption(chatHistoryPayloadCodec.decodeChartOption(latest.getDataJson()));
         view.setCreateTime(latest.getCreateTime());
         view.setMessages(buildMessages(histories));
         return view;
@@ -347,6 +381,7 @@ public class ChatHistoryService {
                 assistantMessage.setSql(history.getSqlText());
                 assistantMessage.setData(chatHistoryPayloadCodec.decodeData(history.getDataJson()));
                 assistantMessage.setTrace(chatHistoryPayloadCodec.decodeTrace(history.getDataJson()));
+                assistantMessage.setChartOption(chatHistoryPayloadCodec.decodeChartOption(history.getDataJson()));
                 assistantMessage.setCreateTime(history.getCreateTime());
                 messages.add(assistantMessage);
             }

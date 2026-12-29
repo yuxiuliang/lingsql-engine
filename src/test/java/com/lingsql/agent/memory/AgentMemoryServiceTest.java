@@ -9,6 +9,7 @@ import com.lingsql.config.LingSqlProperties;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
+import org.springframework.data.domain.Pageable;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -292,11 +293,13 @@ class AgentMemoryServiceTest {
     @Test
     void listForAdminShouldFilterByScopeAndStatus() {
         LocalDateTime now = LocalDateTime.now();
-        when(memoryFactRepository.findTop200ByTenantIdOrderByUpdatedAtDesc("t1")).thenReturn(List.of(
-                fact(40L, "PROCEDURAL", null, "租户口径", "ACTIVE", "ADMIN_APPROVED", 1, now, now.plusDays(10)),
-                fact(41L, "PERMANENT", 7L, "用户记忆", "ACTIVE", "USER_CONFIRMED", 1, now, now.plusDays(10)),
-                fact(42L, "PERMANENT", 7L, "用户旧记忆", "REVOKED", "USER_CONFIRMED", 1, now, now.plusDays(10))
-        ));
+        AgentMemoryFact procedural = fact(40L, "PROCEDURAL", null, "租户口径", "ACTIVE", "ADMIN_APPROVED", 1, now, now.plusDays(10));
+        AgentMemoryFact activeUser = fact(41L, "PERMANENT", 7L, "用户记忆", "ACTIVE", "USER_CONFIRMED", 1, now, now.plusDays(10));
+        AgentMemoryFact revokedUser = fact(42L, "PERMANENT", 7L, "用户旧记忆", "REVOKED", "USER_CONFIRMED", 1, now, now.plusDays(10));
+        when(memoryFactRepository.findForAdmin(eq("t1"), eq(null), eq(null), eq(null), any(Pageable.class)))
+                .thenReturn(List.of(procedural, activeUser, revokedUser));
+        when(memoryFactRepository.findForAdmin(eq("t1"), eq(7L), eq("PERMANENT"), eq("ACTIVE"), any(Pageable.class)))
+                .thenReturn(List.of(activeUser));
 
         List<AgentMemoryFact> all = agentMemoryService.listForAdmin("t1", null, null, null);
         assertEquals(3, all.size());
@@ -305,6 +308,7 @@ class AgentMemoryServiceTest {
                 "t1", 7L, MemoryTier.PERMANENT, MemoryStatus.ACTIVE);
         assertEquals(1, filtered.size());
         assertEquals("用户记忆", filtered.get(0).getFactText());
+        verify(memoryFactRepository).findForAdmin(eq("t1"), eq(7L), eq("PERMANENT"), eq("ACTIVE"), any(Pageable.class));
     }
 
     @Test
@@ -449,10 +453,8 @@ class AgentMemoryServiceTest {
         LocalDateTime now = LocalDateTime.now();
         AgentMemoryFact mine = fact(101L, "PERMANENT", 7L, "我的记忆",
                 "ACTIVE", "USER_CONFIRMED", 1, now, now.plusDays(10));
-        AgentMemoryFact other = fact(102L, "PERMANENT", 8L, "他人记忆",
-                "ACTIVE", "USER_CONFIRMED", 1, now, now.plusDays(10));
-        when(memoryFactRepository.findTop200ByTenantIdOrderByUpdatedAtDesc("t1"))
-                .thenReturn(List.of(mine, other));
+        when(memoryFactRepository.findForAdmin(eq("t1"), eq(7L), eq(null), eq(null), any(Pageable.class)))
+                .thenReturn(List.of(mine));
 
         AgentMemoryExportView export = agentMemoryService.exportForAdmin("t1", 7L);
 
@@ -460,6 +462,7 @@ class AgentMemoryServiceTest {
         assertEquals(7L, export.userId());
         assertEquals("我的记忆", export.memories().get(0).getFactText());
         assertNotNull(export.scope());
+        verify(memoryFactRepository).findForAdmin(eq("t1"), eq(7L), eq(null), eq(null), any(Pageable.class));
     }
 
     private AgentMemoryFact fact(Long id,

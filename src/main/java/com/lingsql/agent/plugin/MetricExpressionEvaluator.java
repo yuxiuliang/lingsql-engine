@@ -22,9 +22,13 @@ public final class MetricExpressionEvaluator {
     /** 变量名最大长度。 */
     private static final int MAX_VARIABLE_NAME_LENGTH = 64;
 
+    /** 递归解析最大深度，防御深层嵌套括号或连续一元符号导致栈溢出。 */
+    private static final int MAX_RECURSION_DEPTH = 64;
+
     private final String source;
     private final Map<String, Object> variables;
     private int position;
+    private int recursionDepth;
 
     private MetricExpressionEvaluator(String source, Map<String, Object> variables) {
         this.source = source;
@@ -103,10 +107,10 @@ public final class MetricExpressionEvaluator {
     private double parseFactor() {
         skipWhitespace();
         if (consume('+')) {
-            return parseFactor();
+            return enterRecursion(this::parseFactor);
         }
         if (consume('-')) {
-            return -parseFactor();
+            return -enterRecursion(this::parseFactor);
         }
         return parsePrimary();
     }
@@ -120,7 +124,7 @@ public final class MetricExpressionEvaluator {
         char current = source.charAt(position);
         if (current == '(') {
             position++;
-            double value = parseExpression();
+            double value = enterRecursion(this::parseExpression);
             skipWhitespace();
             if (!consume(')')) {
                 throw new IllegalArgumentException("指标表达式括号不匹配，位置: " + position);
@@ -134,6 +138,17 @@ public final class MetricExpressionEvaluator {
             return parseVariable();
         }
         throw new IllegalArgumentException("指标表达式存在非法字符: " + current);
+    }
+
+    private double enterRecursion(java.util.function.DoubleSupplier supplier) {
+        if (++recursionDepth > MAX_RECURSION_DEPTH) {
+            throw new IllegalArgumentException("指标表达式嵌套深度超过上限: " + MAX_RECURSION_DEPTH);
+        }
+        try {
+            return supplier.getAsDouble();
+        } finally {
+            recursionDepth--;
+        }
     }
 
     private double parseNumber() {

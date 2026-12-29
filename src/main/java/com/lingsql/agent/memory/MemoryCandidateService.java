@@ -3,17 +3,21 @@ package com.lingsql.agent.memory;
 import com.lingsql.agent.entity.AgentMemoryFact;
 import com.lingsql.agent.orchestration.AgentExecutionContext;
 import com.lingsql.agent.repository.AgentMemoryFactRepository;
+import com.lingsql.chat.entity.ChatHistory;
+import com.lingsql.chat.repository.ChatHistoryRepository;
 import com.lingsql.chat.service.ChatMemoryService;
 import com.lingsql.common.exception.BizException;
 import com.lingsql.common.exception.ErrorCode;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Collectors;
@@ -36,7 +40,6 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class MemoryCandidateService {
 
     /**
@@ -54,6 +57,11 @@ public class MemoryCandidateService {
     private static final int ADMIN_CANDIDATE_LIMIT = 200;
 
     /**
+     * Redis 短期会话窗口过期后，从聊天历史回退拼装的最大成功轮次。
+     */
+    private static final int HISTORY_FALLBACK_TURNS = 10;
+
+    /**
      * 候选保留天数：候选只是待确认建议，默认一年内有效，避免候选池无限堆积。
      */
     private static final int CANDIDATE_RETENTION_DAYS = 365;
@@ -68,8 +76,40 @@ public class MemoryCandidateService {
 
     private final ChatMemoryService chatMemoryService;
 
+    private final ChatHistoryRepository chatHistoryRepository;
+
     /**
-     * 从当前会话窗口提炼候选事实：只落候选池，不生效。
+     * 兼容构造：不注入历史仓储（用于轻量单测）。
+     */
+    public MemoryCandidateService(AgentMemoryFactRepository memoryFactRepository,
+                                  MemoryContentGuard memoryContentGuard,
+                                  MemoryCandidateExtractor memoryCandidateExtractor,
+                                  AgentMemoryService agentMemoryService,
+                                  ChatMemoryService chatMemoryService) {
+        this(memoryFactRepository, memoryContentGuard, memoryCandidateExtractor,
+                agentMemoryService, chatMemoryService, null);
+    }
+
+    /**
+     * 完整构造：注入历史仓储以支持缺省会话定位与 Redis 窗口过期后的受控回退。
+     */
+    @Autowired
+    public MemoryCandidateService(AgentMemoryFactRepository memoryFactRepository,
+                                  MemoryContentGuard memoryContentGuard,
+                                  MemoryCandidateExtractor memoryCandidateExtractor,
+                                  AgentMemoryService agentMemoryService,
+                                  ChatMemoryService chatMemoryService,
+                                  ChatHistoryRepository chatHistoryRepository) {
+        this.memoryFactRepository = memoryFactRepository;
+        this.memoryContentGuard = memoryContentGuard;
+        this.memoryCandidateExtractor = memoryCandidateExtractor;
+        this.agentMemoryService = agentMemoryService;
+        this.chatMemoryService = chatMemoryService;
+        this.chatHistoryRepository = chatHistoryRepository;
+    }
+
+    /**
+     * 从指定或最近会话窗口提炼候选事实：只落候选池，不生效。
      *
      * @param context       Agent 执行上下文
      * @param sourceRef     候选来源标识，为空时使用会话标识
@@ -85,20 +125,32 @@ public class MemoryCandidateService {
             throw new BizException(ErrorCode.INVALID_PARAM, "记忆候选提取必须绑定用户");
         }
         String tenantId = requireTenant(context.tenantId());
-        String history = chatMemoryService.getHistoryPrompt();
+        String resolvedConversationId = resolveConversationId(tenantId, context.userId(), context.conversationId());
+        String history = chatMemoryService.getHistoryPrompt(tenantId, context.userId(), resolvedConversationId);
         if (!StringUtils.hasText(history)) {
-            log.info("会话窗口为空，跳过记忆候选提取: tenantId={}, userId={}", tenantId, context.userId());
+            history = loadHistoryFallbackPrompt(tenantId, context.userId(), resolvedConversationId);
+        }
+        if (!StringUtils.hasText(history)) {
+            log.info("会话窗口为空，跳过记忆候选提取: tenantId={}, userId={}, conversationId={}",
+                    tenantId, context.userId(), resolvedConversationId);
             return List.of();
         }
+        AgentExecutionContext effectiveContext = new AgentExecutionContext(
+                context.executionId(),
+                context.requestId(),
+                tenantId,
+                context.userId(),
+                resolvedConversationId
+        );
         int limit = maxCandidates == null
                 ? MemoryCandidateExtractor.MAX_CANDIDATES
                 : Math.max(1, Math.min(maxCandidates, MemoryCandidateExtractor.MAX_CANDIDATES));
         List<MemoryCandidateExtractor.ExtractedCandidate> extracted =
-                memoryCandidateExtractor.extract(context, history, limit);
+                memoryCandidateExtractor.extract(effectiveContext, history, limit);
         if (extracted.isEmpty()) {
             return List.of();
         }
-        String reference = resolveSourceRef(sourceRef, context);
+        String reference = resolveSourceRef(sourceRef, effectiveContext);
         LocalDateTime now = LocalDateTime.now();
         List<AgentMemoryFact> saved = new ArrayList<>();
         int skippedInjection = 0;
@@ -160,11 +212,9 @@ public class MemoryCandidateService {
     public List<AgentMemoryFact> listCandidatesForAdmin(String tenantId, Long userId) {
         String tenant = requireTenant(tenantId);
         LocalDateTime now = LocalDateTime.now();
-        if (userId != null) {
-            return listCandidates(tenant, userId, ADMIN_CANDIDATE_LIMIT);
-        }
         return memoryFactRepository
-                .findTop200ByTenantIdAndStatusOrderByUpdatedAtDesc(tenant, MemoryStatus.CANDIDATE.name())
+                .findForAdmin(tenant, userId, null, MemoryStatus.CANDIDATE.name(),
+                        PageRequest.of(0, ADMIN_CANDIDATE_LIMIT))
                 .stream()
                 .filter(fact -> !isExpired(fact, now))
                 .limit(ADMIN_CANDIDATE_LIMIT)
@@ -451,6 +501,81 @@ public class MemoryCandidateService {
      * @author 余炘洋
      * @date 2026-10-19
      */
+    /**
+     * 解析目标会话标识：优先使用显式会话标识，未传时自动定位当前用户最近一次对话。
+     */
+    private String resolveConversationId(String tenantId, Long userId, String conversationId) {
+        if (StringUtils.hasText(conversationId)) {
+            return conversationId.trim();
+        }
+        if (chatHistoryRepository == null) {
+            return null;
+        }
+        List<ChatHistory> recent = chatHistoryRepository.findTop50ByTenantIdAndUserIdOrderByCreateTimeDesc(tenantId, userId);
+        if (recent == null || recent.isEmpty()) {
+            return null;
+        }
+        for (ChatHistory item : recent) {
+            if (item != null && StringUtils.hasText(item.getConversationId())) {
+                return item.getConversationId().trim();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Redis 短期会话窗口过期或为空时，受控回退读取最近成功聊天历史并做脱敏拼装。
+     */
+    private String loadHistoryFallbackPrompt(String tenantId, Long userId, String conversationId) {
+        if (chatHistoryRepository == null) {
+            return "";
+        }
+        List<ChatHistory> histories;
+        if (StringUtils.hasText(conversationId)) {
+            histories = chatHistoryRepository.findByTenantIdAndUserIdAndConversationIdOrderByCreateTimeAscIdAsc(
+                    tenantId, userId, conversationId);
+        } else {
+            List<ChatHistory> recent = chatHistoryRepository.findTop50ByTenantIdAndUserIdOrderByCreateTimeDesc(
+                    tenantId, userId);
+            if (recent == null || recent.isEmpty()) {
+                return "";
+            }
+            histories = new ArrayList<>(recent);
+            Collections.reverse(histories);
+        }
+        if (histories == null || histories.isEmpty()) {
+            return "";
+        }
+        List<ChatHistory> succeeded = histories.stream()
+                .filter(item -> item != null
+                        && Integer.valueOf(1).equals(item.getStatus())
+                        && StringUtils.hasText(item.getQuestion())
+                        && StringUtils.hasText(item.getAnswer())
+                        && (item.getSqlText() == null || !item.getSqlText().startsWith("ERROR:")))
+                .toList();
+        if (succeeded.isEmpty()) {
+            return "";
+        }
+        int start = Math.max(0, succeeded.size() - HISTORY_FALLBACK_TURNS);
+        StringBuilder sb = new StringBuilder();
+        for (int index = start; index < succeeded.size(); index++) {
+            ChatHistory item = succeeded.get(index);
+            String maskedQuestion = sanitizeFallbackText(item.getQuestion());
+            String maskedAnswer = sanitizeFallbackText(item.getAnswer());
+            if (!StringUtils.hasText(maskedQuestion) || !StringUtils.hasText(maskedAnswer)) {
+                continue;
+            }
+            sb.append("User: ").append(maskedQuestion).append("\n");
+            sb.append("AI: ").append(maskedAnswer).append("\n");
+        }
+        return sb.toString().trim();
+    }
+
+    private String sanitizeFallbackText(String text) {
+        String masked = chatMemoryService.maskSensitiveText(text);
+        return masked == null ? text : masked;
+    }
+
     private boolean isExpired(AgentMemoryFact fact, LocalDateTime now) {
         return fact.getExpiresAt() != null && !fact.getExpiresAt().isAfter(now);
     }

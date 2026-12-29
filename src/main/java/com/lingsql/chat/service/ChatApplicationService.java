@@ -61,22 +61,36 @@ public class ChatApplicationService {
         if (runResult.querySucceeded()) {
             chatMemoryService.saveSuccessExchange(
                     tenantId,
+                    userId,
+                    conversationId,
                     question,
                     runResult.answer(),
                     runResult.sql(),
                     runResult.data()
             );
         }
-        ChatHistory history = chatHistoryService.saveHistory(
-                tenantId,
-                userId,
-                conversationId,
-                question,
-                runResult.answer(),
-                runResult.sql(),
-                runResult.data(),
-                runResult.trace()
-        );
+        ChatHistory history = runResult.chartOption() == null
+                ? chatHistoryService.saveHistory(
+                        tenantId,
+                        userId,
+                        conversationId,
+                        question,
+                        runResult.answer(),
+                        runResult.sql(),
+                        runResult.data(),
+                        runResult.trace()
+                )
+                : chatHistoryService.saveHistory(
+                        tenantId,
+                        userId,
+                        conversationId,
+                        question,
+                        runResult.answer(),
+                        runResult.sql(),
+                        runResult.data(),
+                        runResult.trace(),
+                        runResult.chartOption()
+                );
         return new ChatResult(
                 runResult.answer(),
                 runResult.data(),
@@ -84,7 +98,10 @@ public class ChatApplicationService {
                 history.getId(),
                 runResult.trace(),
                 conversationId,
-                runResult.failureCode()
+                runResult.failureCode(),
+                runResult.executionId(),
+                runResult.status() == null ? null : runResult.status().toPublicRunStatus(),
+                runResult.chartOption()
         );
     }
 

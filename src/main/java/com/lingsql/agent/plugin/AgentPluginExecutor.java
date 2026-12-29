@@ -3,7 +3,9 @@ package com.lingsql.agent.plugin;
 import com.lingsql.agent.orchestration.AgentExecutionContext;
 import com.lingsql.agent.orchestration.AgentRunControl;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 /**
  * 统一 Agent 插件执行网关。
@@ -11,6 +13,7 @@ import org.springframework.stereotype.Service;
  * @author 余炘洋
  * @date 2026-08-15
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class AgentPluginExecutor {
@@ -26,7 +29,28 @@ public class AgentPluginExecutor {
             I input,
             Class<O> outputType
     ) {
-        IAgentPlugin<?, ?> plugin = registry.require(pluginId);
+        if (!StringUtils.hasText(pluginId)) {
+            throw new AgentPluginException(AgentPluginFailureReason.CONTRACT_VIOLATION, "Agent 插件标识不能为空");
+        }
+        if (context == null || !StringUtils.hasText(context.tenantId())) {
+            throw new AgentPluginException(AgentPluginFailureReason.CONTRACT_VIOLATION,
+                    "Agent 插件执行上下文不完整: " + pluginId);
+        }
+        if (control == null) {
+            throw new AgentPluginException(AgentPluginFailureReason.CONTRACT_VIOLATION,
+                    "Agent 插件运行控制器不能为空: " + pluginId);
+        }
+        if (outputType == null) {
+            throw new AgentPluginException(AgentPluginFailureReason.CONTRACT_VIOLATION,
+                    "Agent 插件输出类型不能为空: " + pluginId);
+        }
+        IAgentPlugin<?, ?> plugin;
+        try {
+            plugin = registry.require(pluginId);
+        } catch (IllegalArgumentException exception) {
+            throw new AgentPluginException(AgentPluginFailureReason.CONTRACT_VIOLATION,
+                    exception.getMessage(), exception);
+        }
         if (input == null || !plugin.inputType().isInstance(input)) {
             throw new AgentPluginException(AgentPluginFailureReason.CONTRACT_VIOLATION,
                     "Agent 插件输入类型不匹配: " + pluginId);
@@ -43,12 +67,29 @@ public class AgentPluginExecutor {
             pluginInvocationOutboxService.record(context.tenantId(), context.executionId(), pluginId, "SUCCEEDED", plugin.descriptor().cost().units());
             return result;
         } catch (AgentPluginException exception) {
-            pluginInvocationOutboxService.record(context.tenantId(), context.executionId(), pluginId, "FAILED", plugin.descriptor().cost().units());
+            recordFailureOutboxSafely(context, pluginId, plugin.descriptor().cost().units(), exception);
             throw exception;
         } catch (RuntimeException exception) {
-            pluginInvocationOutboxService.record(context.tenantId(), context.executionId(), pluginId, "FAILED", plugin.descriptor().cost().units());
+            recordFailureOutboxSafely(context, pluginId, plugin.descriptor().cost().units(), exception);
             throw new AgentPluginException(AgentPluginFailureReason.PLUGIN_FAILED,
                     "Agent 插件执行失败: " + pluginId, exception);
+        }
+    }
+
+    /**
+     * 失败路径写 Outbox 时捕获次生存储异常，防止掩盖原始业务/安全/计费主异常。
+     */
+    private void recordFailureOutboxSafely(AgentExecutionContext context,
+                                           String pluginId,
+                                           int costUnits,
+                                           RuntimeException primaryFailure) {
+        try {
+            pluginInvocationOutboxService.record(
+                    context.tenantId(), context.executionId(), pluginId, "FAILED", costUnits);
+        } catch (RuntimeException outboxFailure) {
+            log.error("插件失败 Outbox 记录异常（保留原始主异常）: tenantId={}, executionId={}, pluginId={}",
+                    context.tenantId(), context.executionId(), pluginId, outboxFailure);
+            primaryFailure.addSuppressed(outboxFailure);
         }
     }
 

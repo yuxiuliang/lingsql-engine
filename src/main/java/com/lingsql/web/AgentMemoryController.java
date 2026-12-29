@@ -12,10 +12,12 @@ import com.lingsql.agent.memory.model.AgentMemorySaveRequest;
 import com.lingsql.agent.memory.model.AgentMemoryView;
 import com.lingsql.agent.orchestration.AgentExecutionContext;
 import com.lingsql.common.result.ApiResponse;
+import com.lingsql.common.trace.RequestTraceContext;
 import com.lingsql.context.TenantContext;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -171,21 +173,29 @@ public class AgentMemoryController {
      */
     @PostMapping("/candidates/extract")
     @PreAuthorize("hasAuthority('API:CHAT:MEMORY:WRITE')")
-    public ApiResponse<List<AgentMemoryView>> extractCandidates(@Valid @RequestBody AgentMemoryExtractRequest request) {
+    public ApiResponse<List<AgentMemoryView>> extractCandidates(
+            @Valid @RequestBody(required = false) AgentMemoryExtractRequest request
+    ) {
         Long userId = TenantContext.getUserId();
         if (userId == null) {
             return ApiResponse.unauthorized("未登录或登录已过期");
         }
         String tenantId = TenantContext.getTenantId();
+        String requestedConversationId = request == null ? null : request.getConversationId();
+        String conversationId = StringUtils.hasText(requestedConversationId)
+                ? requestedConversationId.trim()
+                : TenantContext.getConversationId();
         AgentExecutionContext context = new AgentExecutionContext(
                 UUID.randomUUID().toString(),
-                UUID.randomUUID().toString(),
+                RequestTraceContext.resolveRequestId(),
                 tenantId,
                 userId,
-                TenantContext.getConversationId()
+                conversationId
         );
+        String sourceRef = request == null ? null : request.getSourceRef();
+        Integer maxCandidates = request == null ? null : request.getMaxCandidates();
         List<AgentMemoryView> views = memoryCandidateService
-                .extractCandidates(context, request.getSourceRef(), request.getMaxCandidates())
+                .extractCandidates(context, sourceRef, maxCandidates)
                 .stream()
                 .map(AgentMemoryView::from)
                 .collect(Collectors.toList());

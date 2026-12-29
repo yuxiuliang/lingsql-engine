@@ -172,6 +172,26 @@ class SchemaBackCheckServiceTest {
         assertTrue(observation.endsWith("…"));
     }
 
+    @Test
+    void shouldHandleBacktickQuotedMysqlTablesAndIdentifiers() {
+        MetadataCacheService metadataCacheService = Mockito.mock(MetadataCacheService.class);
+        when(metadataCacheService.getCachedSchema(TENANT_ID)).thenReturn(List.of(
+                table("device", column("id", true), column("device_name", false))
+        ));
+        SchemaBackCheckService service = new SchemaBackCheckService(metadataCacheService);
+
+        String observation = service.describeMismatch(
+                TENANT_ID,
+                "SELECT `device_nam` FROM `biz_db`.`device` LIMIT 10",
+                "Unknown column '`device_nam`' in 'field list'",
+                FALLBACK
+        );
+
+        assertTrue(observation.startsWith("Schema 回查："));
+        assertTrue(observation.contains("表 device 的可用字段"));
+        assertTrue(observation.contains("相近字段候选：device.device_name"));
+    }
+
     private TableInfo table(String tableName, TableInfo.ColumnInfo... columns) {
         TableInfo table = new TableInfo();
         table.setTableName(tableName);

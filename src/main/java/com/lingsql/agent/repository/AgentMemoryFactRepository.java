@@ -1,7 +1,10 @@
 package com.lingsql.agent.repository;
 
 import com.lingsql.agent.entity.AgentMemoryFact;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.time.LocalDateTime;
@@ -16,6 +19,32 @@ import java.util.Optional;
  */
 @Repository
 public interface AgentMemoryFactRepository extends JpaRepository<AgentMemoryFact, Long> {
+
+    /**
+     * 管理端数据库侧多条件过滤查询，替代先取 Top200 再内存过滤，防止历史状态记录超 200 条时漏数。
+     *
+     * @param tenantId 租户标识（必填）
+     * @param userId   用户标识（可空）
+     * @param tier     记忆层级（可空）
+     * @param status   记忆状态（可空）
+     * @param pageable 分页与条数上限
+     * @return 符合条件的记忆列表
+     */
+    @Query("""
+            select f from AgentMemoryFact f
+            where f.tenantId = :tenantId
+              and (:userId is null or f.userId = :userId)
+              and (:tier is null or f.tier = :tier)
+              and (:status is null or f.status = :status)
+            order by f.updatedAt desc, f.id desc
+            """)
+    List<AgentMemoryFact> findForAdmin(
+            @Param("tenantId") String tenantId,
+            @Param("userId") Long userId,
+            @Param("tier") String tier,
+            @Param("status") String status,
+            Pageable pageable
+    );
 
     /**
      * 查询指定范围内的记忆，用于纠正和撤销前的位置定位。

@@ -8,6 +8,7 @@ import com.lingsql.common.exception.BizException;
 import com.lingsql.common.exception.ErrorCode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -108,13 +109,13 @@ public class AgentMemoryService {
         if (!StringUtils.hasText(tenantId)) {
             throw new BizException(ErrorCode.INVALID_PARAM, "租户标识不能为空");
         }
-        return memoryFactRepository.findTop200ByTenantIdOrderByUpdatedAtDesc(tenantId.trim())
-                .stream()
-                .filter(fact -> userId == null || userId.equals(fact.getUserId()))
-                .filter(fact -> tier == null || tier.name().equals(fact.getTier()))
-                .filter(fact -> status == null || status.name().equals(fact.getStatus()))
-                .limit(ADMIN_LIST_LIMIT)
-                .collect(Collectors.toList());
+        return memoryFactRepository.findForAdmin(
+                tenantId.trim(),
+                userId,
+                tier == null ? null : tier.name(),
+                status == null ? null : status.name(),
+                PageRequest.of(0, ADMIN_LIST_LIMIT)
+        );
     }
 
     /**
@@ -574,12 +575,13 @@ public class AgentMemoryService {
      */
     public AgentMemoryExportView exportForAdmin(String tenantId, Long userId) {
         String tenant = requireTenant(tenantId);
-        List<AgentMemoryFact> facts = memoryFactRepository.findTop200ByTenantIdOrderByUpdatedAtDesc(tenant);
-        if (userId != null) {
-            facts = facts.stream()
-                    .filter(fact -> userId.equals(fact.getUserId()))
-                    .collect(Collectors.toList());
-        }
+        List<AgentMemoryFact> facts = memoryFactRepository.findForAdmin(
+                tenant,
+                userId,
+                null,
+                null,
+                PageRequest.of(0, ADMIN_LIST_LIMIT)
+        );
         String scope = userId == null ? "租户全部记忆与候选（含历史状态）" : "指定用户的记忆与候选（含历史状态）";
         return buildExport(tenant, userId, scope, facts);
     }

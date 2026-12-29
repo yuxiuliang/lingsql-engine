@@ -13,6 +13,8 @@ import com.lingsql.agent.memory.model.AgentMemorySaveRequest;
 import com.lingsql.agent.memory.model.AgentMemoryView;
 import com.lingsql.agent.orchestration.AgentExecutionContext;
 import com.lingsql.common.result.ApiResponse;
+import com.lingsql.common.trace.RequestTrace;
+import com.lingsql.common.trace.RequestTraceContext;
 import com.lingsql.context.SessionInfo;
 import com.lingsql.context.TenantContext;
 import org.junit.jupiter.api.AfterEach;
@@ -57,6 +59,7 @@ class AgentMemoryControllerTest {
     @AfterEach
     void clearContext() {
         TenantContext.clear();
+        RequestTraceContext.clear();
     }
 
     @Test
@@ -178,6 +181,25 @@ class AgentMemoryControllerTest {
         assertEquals("conv-9", context.conversationId());
         assertNotNull(context.executionId());
         assertNotNull(context.requestId());
+    }
+
+    @Test
+    void extractCandidatesShouldPreferExplicitConversationIdAndTraceRequestId() {
+        TenantContext.setSessionInfo(new SessionInfo("t1", 7L));
+        RequestTraceContext.setTrace(new RequestTrace("trace-req-99", "trace-id-99"));
+        AgentMemoryExtractRequest request = new AgentMemoryExtractRequest();
+        request.setConversationId("conv-explicit");
+        request.setMaxCandidates(2);
+        when(memoryCandidateService.extractCandidates(any(AgentExecutionContext.class), eq(null), eq(2)))
+                .thenReturn(List.of());
+
+        ApiResponse<List<AgentMemoryView>> response = controller.extractCandidates(request);
+
+        assertEquals(200, response.getCode());
+        ArgumentCaptor<AgentExecutionContext> captor = ArgumentCaptor.forClass(AgentExecutionContext.class);
+        verify(memoryCandidateService).extractCandidates(captor.capture(), eq(null), eq(2));
+        assertEquals("conv-explicit", captor.getValue().conversationId());
+        assertEquals("trace-req-99", captor.getValue().requestId());
     }
 
     @Test

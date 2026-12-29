@@ -99,7 +99,14 @@ public class ChatController {
      */
     @PutMapping("/history/{id}")
     @PreAuthorize("hasAuthority('API:CHAT:HISTORY:WRITE')")
-    public ApiResponse<ChatHistoryView> renameHistory(@PathVariable Long id, @RequestBody ChatHistoryUpdateRequest request) {
+    public ApiResponse<ChatHistoryView> renameHistory(
+            @PathVariable Long id,
+            @Valid @RequestBody ChatHistoryUpdateRequest request
+    ) {
+        if (request == null) {
+            throw new com.lingsql.common.exception.BizException(
+                    com.lingsql.common.exception.ErrorCode.INVALID_PARAM, "请求体不能为空");
+        }
         String tenantId = TenantContext.getTenantId();
         Long userId = TenantContext.getUserId();
         return ApiResponse.success(chatHistoryService.renameHistory(tenantId, userId, id, request.getQuestion()));

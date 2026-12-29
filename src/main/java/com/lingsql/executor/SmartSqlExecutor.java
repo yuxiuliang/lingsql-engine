@@ -5,6 +5,7 @@ import com.lingsql.agent.collaboration.AgentRole;
 import com.lingsql.agent.orchestration.AgentAuditPersistenceException;
 import com.lingsql.agent.orchestration.AgentExecutionContext;
 import com.lingsql.agent.orchestration.AgentRunControl;
+import com.lingsql.agent.orchestration.AgentSecurityBlockedException;
 import com.lingsql.agent.orchestration.SqlQueryTask;
 import com.lingsql.agent.orchestration.sql.CandidateSql;
 import com.lingsql.agent.orchestration.sql.GuardedQueryException;
@@ -227,6 +228,9 @@ public class SmartSqlExecutor implements IAgentPlugin<SqlQueryTask, SqlExecution
     ) {
         String recoveryObservation = null;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (control != null) {
+                control.assertWithinDeadline();
+            }
             try {
                 return executeOnce(context, config, tenantId, question, recoveryObservation, logCommand, trace, attempt, control);
             } catch (SqlExecutionException exception) {
@@ -340,7 +344,15 @@ public class SmartSqlExecutor implements IAgentPlugin<SqlQueryTask, SqlExecution
                         && (bizException.getErrorCode() == ErrorCode.SECURITY_WRITE_BLOCKED
                         || bizException.getErrorCode() == ErrorCode.SECURITY_TENANT_SCOPE_BLOCKED
                         || bizException.getErrorCode() == ErrorCode.SECURITY_ALLOWLIST_BLOCKED)) {
-                    throw bizException;
+                    appendTrace(trace, TRACE_TYPE_FINAL, "结束处理",
+                            "候选 SQL 未通过合规安全校验，本次查询已安全拦截。",
+                            TRACE_STATUS_FAILURE, attempt, AgentRole.SYSTEM, null);
+                    throw new AgentSecurityBlockedException(
+                            bizException.getErrorCode(),
+                            bizException.getMessage(),
+                            trace,
+                            bizException
+                    );
                 }
                 throw new SqlExecutionException(exception.getMessage(), rawSql);
             }

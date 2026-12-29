@@ -2,13 +2,24 @@ package com.lingsql.executor;
 
 import com.lingsql.agent.SqlAgentService;
 import com.lingsql.agent.orchestration.AgentAuditPersistenceException;
+import com.lingsql.agent.orchestration.AgentCallerType;
 import com.lingsql.agent.orchestration.AgentExecutionContext;
+import com.lingsql.agent.orchestration.AgentRunControl;
+import com.lingsql.agent.orchestration.AgentRunPolicy;
+import com.lingsql.agent.orchestration.AgentSecurityBlockedException;
+import com.lingsql.agent.orchestration.SqlQueryTask;
+import com.lingsql.agent.orchestration.sql.CandidateSql;
+import com.lingsql.agent.orchestration.sql.GuardedQueryException;
 import com.lingsql.agent.orchestration.sql.SqlGuardedQueryExecutor;
+import com.lingsql.agent.plugin.AgentPluginException;
+import com.lingsql.agent.plugin.AgentPluginFailureReason;
 import com.lingsql.audit.model.SqlExecuteLogCommand;
 import com.lingsql.audit.service.SqlExecuteLogService;
 import com.lingsql.common.exception.BizException;
 import com.lingsql.common.exception.ErrorCode;
 import com.lingsql.config.LingSqlProperties;
+import com.lingsql.context.SessionInfo;
+import com.lingsql.context.TenantContext;
 import com.lingsql.datasource.model.TenantDbConfig;
 import com.lingsql.datasource.repository.TenantDbConfigRepository;
 import com.lingsql.llm.ModelCallResult;
@@ -16,6 +27,7 @@ import com.lingsql.schema.MetadataCacheService;
 import com.lingsql.schema.model.TableInfo;
 import com.lingsql.security.SqlRewriter;
 import com.lingsql.security.SqlSecurityChecker;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
@@ -24,8 +36,11 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -37,6 +52,133 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class SmartSqlExecutorResilienceTest {
+
+    @AfterEach
+    void clearTenantContext() {
+        TenantContext.clear();
+    }
+
+    @Test
+    void guardedQueryExecutorShouldBindExplicitTenantContextAndRestoreAfterJdbc() {
+        SqlSecurityChecker securityChecker = Mockito.mock(SqlSecurityChecker.class);
+        SqlRewriter rewriter = Mockito.mock(SqlRewriter.class);
+        JdbcTemplate jdbcTemplate = Mockito.mock(JdbcTemplate.class);
+        TenantDbConfig config = new TenantDbConfig();
+        config.setTenantId("TENANT_TARGET");
+
+        TenantContext.setSessionInfo(new SessionInfo("ADMIN_TENANT", 999L));
+        TenantContext.setConversationId("admin-conv");
+
+        AtomicReference<String> seenTenantId = new AtomicReference<>();
+        AtomicReference<Long> seenUserId = new AtomicReference<>();
+        AtomicReference<String> seenConversationId = new AtomicReference<>();
+        when(rewriter.rewrite("SELECT 1", config, "TENANT_TARGET")).thenReturn("SELECT 1");
+        when(jdbcTemplate.queryForList("SELECT 1")).thenAnswer(invocation -> {
+            seenTenantId.set(TenantContext.getTenantId());
+            seenUserId.set(TenantContext.getUserId());
+            seenConversationId.set(TenantContext.getConversationId());
+            return List.of(Map.of("v", 1));
+        });
+
+        SqlGuardedQueryExecutor guardedExecutor = new SqlGuardedQueryExecutor(rewriter, securityChecker, jdbcTemplate);
+        guardedExecutor.execute(new CandidateSql("SELECT 1"), config, "TENANT_TARGET");
+
+        assertEquals("TENANT_TARGET", seenTenantId.get());
+        assertNull(seenUserId.get());
+        assertNull(seenConversationId.get());
+        assertEquals("ADMIN_TENANT", TenantContext.getTenantId());
+        assertEquals(999L, TenantContext.getUserId());
+        assertEquals("admin-conv", TenantContext.getConversationId());
+    }
+
+    @Test
+    void guardedQueryExecutorShouldFailClosedWhenTenantBlank() {
+        SqlGuardedQueryExecutor guardedExecutor = new SqlGuardedQueryExecutor(
+                Mockito.mock(SqlRewriter.class),
+                Mockito.mock(SqlSecurityChecker.class),
+                Mockito.mock(JdbcTemplate.class)
+        );
+        GuardedQueryException ex = assertThrows(GuardedQueryException.class,
+                () -> guardedExecutor.execute(new CandidateSql("SELECT 1"), new TenantDbConfig(), "  "));
+        assertTrue(ex.getCause() instanceof BizException);
+    }
+
+    @Test
+    void executeShouldPreserveSanitizedAuditTraceOnSecurityRejection() {
+        SqlAgentService agentService = Mockito.mock(SqlAgentService.class);
+        SqlSecurityChecker securityChecker = Mockito.mock(SqlSecurityChecker.class);
+        SqlRewriter rewriter = Mockito.mock(SqlRewriter.class);
+        TenantDbConfigRepository configRepository = Mockito.mock(TenantDbConfigRepository.class);
+        SqlExecuteLogService logService = Mockito.mock(SqlExecuteLogService.class);
+        SqlTaskTracker taskTracker = Mockito.mock(SqlTaskTracker.class);
+        JdbcTemplate jdbcTemplate = Mockito.mock(JdbcTemplate.class);
+
+        TenantDbConfig config = new TenantDbConfig();
+        config.setTenantId("TENANT_A");
+        when(configRepository.findByTenantId("TENANT_A")).thenReturn(Optional.of(config));
+        when(agentService.generateSql(any(AgentExecutionContext.class), eq("删除订单"), eq(1)))
+                .thenReturn(modelResult("DELETE FROM orders"));
+        doThrow(new BizException(ErrorCode.SECURITY_WRITE_BLOCKED, "写操作被拦截"))
+                .when(securityChecker).checkCandidate("DELETE FROM orders", config, "TENANT_A");
+
+        SmartSqlExecutor executor = new SmartSqlExecutor(
+                agentService,
+                new SqlGuardedQueryExecutor(rewriter, securityChecker, jdbcTemplate),
+                new SqlRecoveryPolicy(new LingSqlProperties()),
+                new SchemaBackCheckService(Mockito.mock(MetadataCacheService.class)),
+                configRepository,
+                logService,
+                taskTracker
+        );
+
+        AgentSecurityBlockedException ex = assertThrows(AgentSecurityBlockedException.class,
+                () -> executor.execute("TENANT_A", "删除订单", "WEB"));
+
+        assertEquals(ErrorCode.SECURITY_WRITE_BLOCKED, ex.getErrorCode());
+        assertTrue(ex.getTrace().stream().anyMatch(step -> "合规审计拒绝".equals(step.getTitle())));
+    }
+
+    @Test
+    void executeShouldEnforceDeadlineBeforeNextSelfHealingAttempt() {
+        SqlAgentService agentService = Mockito.mock(SqlAgentService.class);
+        SqlSecurityChecker securityChecker = Mockito.mock(SqlSecurityChecker.class);
+        SqlRewriter rewriter = Mockito.mock(SqlRewriter.class);
+        TenantDbConfigRepository configRepository = Mockito.mock(TenantDbConfigRepository.class);
+        SqlExecuteLogService logService = Mockito.mock(SqlExecuteLogService.class);
+        SqlTaskTracker taskTracker = Mockito.mock(SqlTaskTracker.class);
+        JdbcTemplate jdbcTemplate = Mockito.mock(JdbcTemplate.class);
+
+        TenantDbConfig config = new TenantDbConfig();
+        config.setTenantId("TENANT_A");
+        when(configRepository.findByTenantId("TENANT_A")).thenReturn(Optional.of(config));
+        AgentRunControl control = new AgentRunControl(new AgentRunPolicy(
+                Set.of(SmartSqlExecutor.PLUGIN_ID), 1, AgentCallerType.SYSTEM, 3, 3, 60_000L));
+        when(agentService.generateSql(any(AgentExecutionContext.class), eq("查询订单"), eq(1)))
+                .thenReturn(modelResult("SELECT bad_col FROM orders"));
+        when(rewriter.rewrite(anyString(), any(TenantDbConfig.class), anyString()))
+                .thenAnswer(inv -> inv.getArgument(0));
+        when(jdbcTemplate.queryForList("SELECT bad_col FROM orders")).thenAnswer(inv -> {
+            control.cancel();
+            throw new RuntimeException("Unknown column 'bad_col'");
+        });
+
+        SmartSqlExecutor executor = new SmartSqlExecutor(
+                agentService,
+                new SqlGuardedQueryExecutor(rewriter, securityChecker, jdbcTemplate),
+                new SqlRecoveryPolicy(new LingSqlProperties()),
+                new SchemaBackCheckService(Mockito.mock(MetadataCacheService.class)),
+                configRepository,
+                logService,
+                taskTracker
+        );
+
+        AgentPluginException ex = assertThrows(AgentPluginException.class, () -> executor.execute(
+                new AgentExecutionContext("exec-1", "req-1", "TENANT_A", 1L, "conv-1"),
+                control,
+                new SqlQueryTask("查询订单", "WEB")
+        ));
+        assertEquals(AgentPluginFailureReason.DEADLINE_EXCEEDED, ex.getReason());
+    }
 
     @Test
     void executeShouldFailClosedWhenAuditPersistenceFails() {

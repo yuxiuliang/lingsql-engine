@@ -7,6 +7,7 @@ import com.lingsql.agent.orchestration.AgentRunPolicy;
 import com.lingsql.agent.service.AgentPluginGrantService;
 import com.lingsql.agent.service.PluginInvocationOutboxService;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.List;
 import java.util.Set;
@@ -75,6 +76,39 @@ class AgentPluginExecutorTest {
         verify(outboxService).record(eq("tenant-a"), eq("exec-1"), eq("system_tool"), eq("SUCCEEDED"), anyInt());
     }
 
+    @Test
+    void unknownPluginAndNullContextShouldThrowContractViolation() {
+        AgentPluginException unknown = assertThrows(AgentPluginException.class,
+                () -> executor.execute("missing_tool", CONTEXT, control("missing_tool"), "payload", String.class));
+        assertEquals(AgentPluginFailureReason.CONTRACT_VIOLATION, unknown.getReason());
+
+        AgentPluginException nullCtx = assertThrows(AgentPluginException.class,
+                () -> executor.execute("system_tool", null, control("system_tool"), "payload", String.class));
+        assertEquals(AgentPluginFailureReason.CONTRACT_VIOLATION, nullCtx.getReason());
+    }
+
+    @Test
+    void failureOutboxErrorShouldNotMaskPrimaryPluginException() {
+        StubPlugin failingPlugin = new StubPlugin(new AgentPluginDescriptor(
+                "failing_tool", "1.0.0", AgentPluginAccess.SYSTEM_ONLY, AgentPluginCost.LOW, false, "失败插件")) {
+            @Override
+            public String execute(AgentExecutionContext context, AgentRunControl control, String input) {
+                throw new IllegalStateException("主业务异常");
+            }
+        };
+        Mockito.doThrow(new RuntimeException("outbox DB down"))
+                .when(outboxService).record(anyString(), anyString(), eq("failing_tool"), eq("FAILED"), anyInt());
+        AgentPluginExecutor customExecutor = new AgentPluginExecutor(
+                new AgentPluginRegistry(List.of(failingPlugin)), outboxService, grantService);
+
+        AgentPluginException ex = assertThrows(AgentPluginException.class,
+                () -> customExecutor.execute("failing_tool", CONTEXT, control("failing_tool"), "p", String.class));
+
+        assertEquals(AgentPluginFailureReason.PLUGIN_FAILED, ex.getReason());
+        assertEquals("主业务异常", ex.getCause().getMessage());
+        assertEquals(1, ex.getCause().getSuppressed().length);
+    }
+
     private AgentRunControl control(String pluginId) {
         return new AgentRunControl(new AgentRunPolicy(Set.of(pluginId), 1, AgentCallerType.SYSTEM, 3, 3, 10_000L));
     }
@@ -82,7 +116,7 @@ class AgentPluginExecutorTest {
     /**
      * 测试替身插件：只回显输入，用于验证网关判定与调用次数。
      */
-    private static final class StubPlugin implements IAgentPlugin<String, String> {
+    private static class StubPlugin implements IAgentPlugin<String, String> {
 
         private final AgentPluginDescriptor descriptor;
         private final AtomicInteger invocations = new AtomicInteger();

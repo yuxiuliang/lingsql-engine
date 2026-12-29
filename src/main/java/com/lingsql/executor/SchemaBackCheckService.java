@@ -178,8 +178,9 @@ public class SchemaBackCheckService {
                 if (result.size() >= MAX_TABLES) {
                     break;
                 }
-                if (StringUtils.hasText(table) && IDENTIFIER_PATTERN.matcher(table).matches()) {
-                    result.add(table);
+                String cleaned = stripIdentifierQuotes(table);
+                if (StringUtils.hasText(cleaned) && IDENTIFIER_PATTERN.matcher(cleaned).matches()) {
+                    result.add(cleaned);
                 }
             }
             return result;
@@ -204,12 +205,27 @@ public class SchemaBackCheckService {
         Matcher matcher = QUOTED_IDENTIFIER_PATTERN.matcher(errorMessage);
         List<String> identifiers = new ArrayList<>();
         while (matcher.find() && identifiers.size() < MAX_REPORTED_IDENTIFIERS) {
-            String candidate = matcher.group(1);
-            if (IDENTIFIER_PATTERN.matcher(candidate).matches() && !identifiers.contains(candidate)) {
+            String candidate = stripIdentifierQuotes(matcher.group(1));
+            if (StringUtils.hasText(candidate)
+                    && IDENTIFIER_PATTERN.matcher(candidate).matches()
+                    && !identifiers.contains(candidate)) {
                 identifiers.add(candidate);
             }
         }
         return identifiers;
+    }
+
+    /**
+     * 剥离 MySQL 反引号与 ANSI 双引号，避免带引号的表名/字段名被标识符白名单误判丢弃。
+     *
+     * @param raw 原始标识符
+     * @return 清理后的标识符
+     */
+    private String stripIdentifierQuotes(String raw) {
+        if (!StringUtils.hasText(raw)) {
+            return "";
+        }
+        return raw.replace("`", "").replace("\"", "").trim();
     }
 
     /**

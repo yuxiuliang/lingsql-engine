@@ -6,6 +6,8 @@ import com.lingsql.chat.model.ChatHistoryDetailView;
 import com.lingsql.chat.model.ChatHistoryView;
 import com.lingsql.chat.model.ChatTraceStep;
 import com.lingsql.chat.repository.ChatHistoryRepository;
+import com.lingsql.common.exception.BizException;
+import com.lingsql.common.exception.ErrorCode;
 import com.lingsql.common.pagination.PageParamResolver;
 import com.lingsql.common.result.PageResult;
 import com.lingsql.config.LingSqlProperties;
@@ -23,6 +25,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
@@ -103,6 +106,18 @@ class ChatHistoryServiceTest {
         assertEquals("assistant", detail.getMessages().get(3).getRole());
         assertEquals("再看看华东区域", detail.getMessages().get(2).getContent());
         assertEquals("华东区域销售额为 45 万", detail.getMessages().get(3).getContent());
+    }
+
+    @Test
+    void renameHistoryShouldRejectOverlongTitle() {
+        ChatHistoryRepository repository = Mockito.mock(ChatHistoryRepository.class);
+        StringRedisTemplate stringRedisTemplate = Mockito.mock(StringRedisTemplate.class);
+        ChatHistoryService service = createService(repository, stringRedisTemplate);
+
+        BizException ex = assertThrows(BizException.class,
+                () -> service.renameHistory("TENANT_A", 1001L, 22L, "标".repeat(256)));
+
+        assertEquals(ErrorCode.INVALID_PARAM, ex.getErrorCode());
     }
 
     private ChatHistoryService createService(ChatHistoryRepository repository, StringRedisTemplate stringRedisTemplate) {

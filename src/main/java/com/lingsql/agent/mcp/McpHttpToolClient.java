@@ -1,16 +1,22 @@
 package com.lingsql.agent.mcp;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
 
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -18,7 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * MCP 远程插件客户端（JSON-RPC 2.0 over HTTP，Streamable HTTP 传输）。
  *
  * <p>安全边界：MCP 工具永远在独立进程执行，本客户端只做受控转发，不加载远端代码、
- * 不解释远端脚本。未配置 endpoint、握手失败或返回非法结构时一律fail-closed，
+ * 不解释远端脚本。未配置 endpoint、握手失败、工具未在已发现白名单内或远端返回错误时一律 fail-closed，
  * 绝不返回未验证的远端内容。</p>
  *
  * @author 余炘洋
@@ -30,15 +36,37 @@ public class McpHttpToolClient {
 
     private static final String PROTOCOL_VERSION = "2025-06-18";
     private static final String SESSION_HEADER = "Mcp-Session-Id";
+    private static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(5);
+    private static final Duration DEFAULT_READ_TIMEOUT = Duration.ofSeconds(15);
 
-    private final RestClient.Builder restClientBuilder;
+    private final RestClient restClient;
     private final String endpoint;
     private final AtomicInteger requestId = new AtomicInteger();
     private final AtomicReference<String> sessionId = new AtomicReference<>();
+    private final AtomicReference<Set<String>> allowedTools = new AtomicReference<>(Set.of());
 
+    @Autowired
     public McpHttpToolClient(RestClient.Builder restClientBuilder, Environment environment) {
-        this.restClientBuilder = restClientBuilder;
+        this(restClientBuilder, environment, true);
+    }
+
+    /**
+     * 包内测试构造：允许测试在绑定 {@code MockRestServiceServer} 时保留测试请求工厂。
+     *
+     * @param restClientBuilder   RestClient 构造器
+     * @param environment         环境配置
+     * @param configureTimeouts   是否装配默认连接/读取超时工厂
+     */
+    McpHttpToolClient(RestClient.Builder restClientBuilder, Environment environment, boolean configureTimeouts) {
         this.endpoint = trimTrailingSlash(environment.getProperty("lingsql.agent.mcp.base-url", ""));
+        if (configureTimeouts) {
+            SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+            factory.setConnectTimeout(resolveTimeout(environment, "lingsql.agent.mcp.connect-timeout-ms", DEFAULT_CONNECT_TIMEOUT));
+            factory.setReadTimeout(resolveTimeout(environment, "lingsql.agent.mcp.read-timeout-ms", DEFAULT_READ_TIMEOUT));
+            this.restClient = restClientBuilder.requestFactory(factory).build();
+        } else {
+            this.restClient = restClientBuilder.build();
+        }
     }
 
     public boolean available() {
@@ -61,17 +89,16 @@ public class McpHttpToolClient {
         if (response == null) {
             return false;
         }
-        // Streamable HTTP 要求握手成功后向服务端补发 notifications/initialized
+        // Streamable HTTP 要求握手成功后向服务端补发 JSON-RPC 通知（通知不得携带 id 字段）
         notify("notifications/initialized", Map.of());
         return true;
     }
 
     /**
-     * 列出远端工具定义。
+     * 列出远端工具定义，并刷新允许调用的工具名白名单。
      *
      * @return 工具定义列表；不可用或失败时返回空列表
      */
-    @SuppressWarnings("unchecked")
     public List<McpToolDefinition> listTools() {
         if (!available()) {
             return List.of();
@@ -85,10 +112,12 @@ public class McpHttpToolClient {
             return List.of();
         }
         List<McpToolDefinition> definitions = new ArrayList<>();
+        Set<String> discoveredNames = new LinkedHashSet<>();
         for (Object item : list) {
             if (item instanceof Map<?, ?> tool) {
-                String name = String.valueOf(tool.get("name"));
-                if (name == null || name.isBlank() || "null".equals(name)) {
+                Object rawName = tool.get("name");
+                String name = rawName == null ? null : String.valueOf(rawName).trim();
+                if (name == null || name.isBlank()) {
                     continue;
                 }
                 Object description = tool.get("description");
@@ -97,26 +126,38 @@ public class McpHttpToolClient {
                         name,
                         description == null ? "" : String.valueOf(description),
                         schema == null ? "{}" : String.valueOf(schema)));
+                discoveredNames.add(name);
             }
         }
+        allowedTools.set(Set.copyOf(discoveredNames));
         return List.copyOf(definitions);
     }
 
     /**
-     * 调用远端工具。仅允许调用已注册名称的工具，禁止按远端提供的 URL 直接转发。
+     * 调用远端工具。仅允许调用已在 {@link #listTools()} 中发现并登记的白名单工具，
+     * 远端返回 {@code isError=true} 或非法响应时 fail-closed 返回 null。
      *
-     * @param toolName 工具名
+     * @param toolName  工具名
      * @param arguments 工具入参
-     * @return 工具返回内容；失败时返回 null
+     * @return 工具返回内容；拒绝或失败时返回 null
      */
     public String callTool(String toolName, Map<String, Object> arguments) {
         if (!available() || toolName == null || toolName.isBlank()) {
             return null;
         }
+        String normalizedName = toolName.trim();
+        if (!isToolAllowed(normalizedName)) {
+            log.warn("MCP 工具未在已发现白名单内，已拒绝调用: toolName={}", normalizedName);
+            return null;
+        }
         Map<String, Object> response = exchange("tools/call", Map.of(
-                "name", toolName,
+                "name", normalizedName,
                 "arguments", arguments == null ? Map.of() : arguments));
         if (response == null || !(response.get("result") instanceof Map<?, ?> result)) {
+            return null;
+        }
+        if (Boolean.TRUE.equals(result.get("isError"))) {
+            log.warn("MCP 工具返回错误标记，已 fail-closed 丢弃输出: toolName={}", normalizedName);
             return null;
         }
         Object content = result.get("content");
@@ -129,7 +170,16 @@ public class McpHttpToolClient {
                 }
             }
         }
-        return String.valueOf(result.get("isError") != null ? result.get("isError") : result);
+        return null;
+    }
+
+    private boolean isToolAllowed(String toolName) {
+        Set<String> current = allowedTools.get();
+        if (current.isEmpty()) {
+            listTools();
+            current = allowedTools.get();
+        }
+        return current.contains(toolName);
     }
 
     private void notify(String method, Map<String, Object> params) {
@@ -143,7 +193,6 @@ public class McpHttpToolClient {
         }
     }
 
-    @SuppressWarnings("unchecked")
     private Map<String, Object> exchange(String method, Map<String, Object> params) {
         if (!available()) {
             return null;
@@ -156,13 +205,17 @@ public class McpHttpToolClient {
         }
     }
 
+    @SuppressWarnings("unchecked")
     private Map<String, Object> request(String method, Map<String, Object> params, boolean expectBody) {
-        Map<String, Object> payload = Map.of(
-                "jsonrpc", "2.0",
-                "id", requestId.incrementAndGet(),
-                "method", method,
-                "params", params == null ? Map.of() : params);
-        RestClient.RequestBodySpec spec = restClientBuilder.build().post()
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("jsonrpc", "2.0");
+        // JSON-RPC 2.0 规范：通知消息（expectBody == false）严禁携带 id 字段
+        if (expectBody) {
+            payload.put("id", requestId.incrementAndGet());
+        }
+        payload.put("method", method);
+        payload.put("params", params == null ? Map.of() : params);
+        RestClient.RequestBodySpec spec = restClient.post()
                 .uri(endpoint)
                 .contentType(MediaType.APPLICATION_JSON)
                 .accept(MediaType.APPLICATION_JSON)
@@ -198,6 +251,14 @@ public class McpHttpToolClient {
         if (issued != null && !issued.isBlank()) {
             sessionId.set(issued);
         }
+    }
+
+    private Duration resolveTimeout(Environment environment, String propertyKey, Duration fallback) {
+        Long millis = environment == null ? null : environment.getProperty(propertyKey, Long.class);
+        if (millis == null || millis <= 0) {
+            return fallback;
+        }
+        return Duration.ofMillis(millis);
     }
 
     private String trimTrailingSlash(String value) {

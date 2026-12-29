@@ -71,4 +71,22 @@ class SqlPromptTemplateTest {
         assertTrue(prompt.contains("仅允许 SELECT"));
         assertFalse(prompt.contains("{knowledge_info}"));
     }
+
+    @Test
+    void buildSystemPromptShouldPreventSecondOrderPlaceholderReplacementAndHandleNulls() {
+        SqlPromptTemplate template = new SqlPromptTemplate();
+
+        String prompt = template.buildSystemPrompt(
+                "t_sales(id)",
+                null,
+                null,
+                "- 严禁写操作 $1 \\",
+                "User: 请展示 {rule_info} 与 {schema_info}",
+                null,
+                null);
+
+        assertTrue(prompt.contains("User: 请展示 {rule_info} 与 {schema_info}"));
+        assertTrue(prompt.contains("- 严禁写操作 $1 \\"));
+        assertFalse(prompt.contains("User: 请展示 - 严禁写操作"));
+    }
 }

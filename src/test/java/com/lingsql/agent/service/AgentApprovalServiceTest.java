@@ -1,19 +1,27 @@
 package com.lingsql.agent.service;
 
 import com.lingsql.agent.entity.AgentApprovalNode;
+import com.lingsql.agent.entity.AgentCheckpoint;
+import com.lingsql.agent.model.AgentApprovalView;
 import com.lingsql.agent.orchestration.AgentRunStage;
 import com.lingsql.agent.repository.AgentApprovalNodeRepository;
+import com.lingsql.agent.repository.AgentCheckpointRepository;
 import com.lingsql.common.exception.BizException;
 import com.lingsql.common.exception.ErrorCode;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
@@ -65,7 +73,9 @@ class AgentApprovalServiceTest {
     void decideShouldApprovePendingNode() {
         AgentApprovalNode node = node(AgentApprovalService.STATUS_PENDING);
         when(repository.findById(1L)).thenReturn(Optional.of(node));
-        when(repository.save(any(AgentApprovalNode.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(repository.decideIfPending(eq(1L), eq(AgentApprovalService.STATUS_PENDING),
+                eq(AgentApprovalService.STATUS_APPROVED), eq("99"), any(LocalDateTime.class), eq("同意执行")))
+                .thenReturn(1);
 
         AgentApprovalNode decided = service.decide(1L, true, " 99 ", "同意执行");
 
@@ -73,6 +83,70 @@ class AgentApprovalServiceTest {
         assertEquals("99", decided.getApproverId());
         assertEquals("同意执行", decided.getComment());
         assertEquals(true, decided.getDecidedAt() != null);
+    }
+
+    @Test
+    void decideShouldRejectConcurrentConflictWhenAtomicUpdateReturnsZero() {
+        AgentApprovalNode node = node(AgentApprovalService.STATUS_PENDING);
+        when(repository.findById(1L)).thenReturn(Optional.of(node));
+        when(repository.decideIfPending(eq(1L), eq(AgentApprovalService.STATUS_PENDING),
+                eq(AgentApprovalService.STATUS_APPROVED), eq("99"), any(LocalDateTime.class), eq("同意")))
+                .thenReturn(0);
+
+        BizException exception = assertThrows(BizException.class,
+                () -> service.decide(1L, true, "99", "同意"));
+
+        assertEquals(ErrorCode.CONFLICT, exception.getErrorCode());
+    }
+
+    @Test
+    void claimForResumeShouldSucceedOnceAndRejectConcurrentClaim() {
+        AgentApprovalNode approved = node(AgentApprovalService.STATUS_APPROVED);
+        when(repository.claimForResume(1L, "tenant-a", AgentApprovalService.STATUS_APPROVED,
+                AgentRunStage.APPROVAL_REQUESTED.name(), AgentRunStage.RESUME_COMPLETED.name()))
+                .thenReturn(1, 0);
+
+        service.claimForResume(approved);
+
+        BizException conflict = assertThrows(BizException.class, () -> service.claimForResume(approved));
+        assertEquals(ErrorCode.CONFLICT, conflict.getErrorCode());
+    }
+
+    @Test
+    void toViewsShouldEnrichSanitizedQuestionSummaryAndResumedMetadata() {
+        AgentCheckpointRepository checkpointRepo = Mockito.mock(AgentCheckpointRepository.class);
+        AgentApprovalService enrichedService = new AgentApprovalService(repository, checkpointRepo, new ObjectMapper());
+        AgentApprovalNode approved = node(AgentApprovalService.STATUS_APPROVED);
+        approved.setStage(AgentRunStage.RESUME_COMPLETED.name());
+
+        AgentCheckpoint requestCp = new AgentCheckpoint();
+        requestCp.setId(10L);
+        requestCp.setTenantId("tenant-a");
+        requestCp.setExecutionId("exec-1");
+        requestCp.setStage(AgentRunStage.APPROVAL_REQUESTED.name());
+        requestCp.setPayloadJson("{\"question\":\"查询客户 13812345678 token=abc123 " + "销售额".repeat(50) + "\"}");
+        requestCp.setCreatedAt(LocalDateTime.of(2026, 10, 26, 10, 0));
+
+        AgentCheckpoint resumedCp = new AgentCheckpoint();
+        resumedCp.setId(15L);
+        resumedCp.setTenantId("tenant-a");
+        resumedCp.setExecutionId("exec-1");
+        resumedCp.setStage(AgentRunStage.RESUME_COMPLETED.name());
+        resumedCp.setCreatedAt(LocalDateTime.of(2026, 10, 26, 10, 5));
+
+        when(checkpointRepo.findByExecutionIdInOrderByIdDesc(Set.of("exec-1")))
+                .thenReturn(List.of(resumedCp, requestCp));
+
+        List<AgentApprovalView> views = enrichedService.toViews(List.of(approved));
+
+        assertEquals(1, views.size());
+        AgentApprovalView view = views.getFirst();
+        assertTrue(view.resumed());
+        assertEquals(LocalDateTime.of(2026, 10, 26, 10, 5), view.resumedAt());
+        assertNotNull(view.questionSummary());
+        assertTrue(view.questionSummary().length() <= 120);
+        assertFalse(view.questionSummary().contains("13812345678"));
+        assertFalse(view.questionSummary().contains("abc123"));
     }
 
     @Test
@@ -145,7 +219,7 @@ class AgentApprovalServiceTest {
 
     @Test
     void latestShouldDelegateToRepository() {
-        when(repository.findTopByTenantIdAndExecutionIdOrderByCreatedAtDesc(eq("tenant-a"), eq("exec-1")))
+        when(repository.findTopByTenantIdAndExecutionIdOrderByIdDesc(eq("tenant-a"), eq("exec-1")))
                 .thenReturn(Optional.of(node(AgentApprovalService.STATUS_PENDING)));
 
         assertEquals(true, service.latest("tenant-a", "exec-1").isPresent());

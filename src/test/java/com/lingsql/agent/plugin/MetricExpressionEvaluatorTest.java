@@ -116,4 +116,15 @@ class MetricExpressionEvaluatorTest {
         assertThrows(IllegalArgumentException.class, () -> eval("java.lang.Runtime"));
         assertThrows(IllegalArgumentException.class, () -> eval("T(java.lang.Runtime)"));
     }
+
+    @Test
+    void rejectsExcessiveRecursionDepth() {
+        String deepParens = "(".repeat(70) + "1" + ")".repeat(70);
+        IllegalArgumentException parenEx = assertThrows(IllegalArgumentException.class, () -> eval(deepParens));
+        assertTrue(parenEx.getMessage().contains("嵌套深度超过上限"));
+
+        String deepUnary = "-".repeat(70) + "1";
+        IllegalArgumentException unaryEx = assertThrows(IllegalArgumentException.class, () -> eval(deepUnary));
+        assertTrue(unaryEx.getMessage().contains("嵌套深度超过上限"));
+    }
 }

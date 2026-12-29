@@ -27,6 +27,7 @@ import org.springframework.util.StringUtils;
 
 import javax.sql.DataSource;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * SQL 生成核心服务，负责 Prompt 拼装与 LLM 交互。
@@ -41,6 +42,8 @@ public class SqlAgentService {
 
     private static final String MODEL_CALLER_TYPE = "AGENT";
     private static final String MODEL_STAGE = "SQL_ARCHITECT";
+    private static final Pattern CODE_FENCE_START = Pattern.compile("^\\s*```[A-Za-z0-9_-]*\\s*(?:\\r?\\n|\\s+)?");
+    private static final Pattern CODE_FENCE_END = Pattern.compile("(?:\\r?\\n|\\s+)?```\\s*$");
 
     private final IModelGateway modelGateway;
     private final MetadataCacheService metadataCacheService;
@@ -144,10 +147,10 @@ public class SqlAgentService {
             metadataCacheService.cacheSchema(tenantId, tables);
         }
 
-        // 表多时先按问题粗筛：只把最相关的若干张表展开字段，其余仅保留表名，
-        // 既压缩提示词体量（100 张 × 25 字段约 116 KB），也减少无关表对生成 SQL 的干扰。
+        // 表多时先按问题粗筛：重试轮次同时纳入 Schema 回查观察中的相近候选表名，避免纠错目标表继续被折叠。
+        String selectorInput = StringUtils.hasText(reason) ? userInput + "\n" + reason : userInput;
         SchemaTableSelector.Selection selection =
-                SchemaTableSelector.select(userInput, tables, SchemaTableSelector.DEFAULT_MAX_FULL_TABLES);
+                SchemaTableSelector.select(selectorInput, tables, SchemaTableSelector.DEFAULT_MAX_FULL_TABLES);
         logSelection(tenantId, tables.size(), selection);
         String schemaInfo = metadataCacheService.getAiFriendlySchema(
                 tenantId, selection.fullTables(), selection.nameOnlyTables());
@@ -156,7 +159,8 @@ public class SqlAgentService {
         String joinInfo = semanticLexicon.renderJoinRules(tenantId);
         String ruleInfo = buildRuleInfo(config);
 
-        String historyPrompt = chatMemoryService.getHistoryPrompt();
+        String historyPrompt = chatMemoryService.getHistoryPrompt(
+                tenantId, context.userId(), context.conversationId());
         if (!StringUtils.hasText(historyPrompt)) {
             historyPrompt = "无";
         }
@@ -242,7 +246,7 @@ public class SqlAgentService {
     }
 
     /**
-     * 清洗模型输出的 SQL 文本。
+     * 清洗模型输出的 SQL 文本：使用正则剥离首尾任意大小写语言围栏（如 ```sql、```SQL、```mysql、```）。
      *
      * @param sql 模型输出
      * @return 清洗结果
@@ -253,7 +257,12 @@ public class SqlAgentService {
         if (sql == null) {
             return "";
         }
-        return sql.replace("```sql", "").replace("```", "").trim();
+        String trimmed = sql.trim();
+        if (trimmed.startsWith("```")) {
+            trimmed = CODE_FENCE_START.matcher(trimmed).replaceFirst("");
+            trimmed = CODE_FENCE_END.matcher(trimmed).replaceFirst("");
+        }
+        return trimmed.trim();
     }
 
     /**

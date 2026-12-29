@@ -22,6 +22,7 @@ public class ChatHistoryDetailView {
     private String sql;
     private List<Map<String, Object>> data;
     private List<ChatTraceStep> trace;
+    private Map<String, Object> chartOption;
     private LocalDateTime createTime;
     private List<ChatHistoryMessageView> messages;
 }

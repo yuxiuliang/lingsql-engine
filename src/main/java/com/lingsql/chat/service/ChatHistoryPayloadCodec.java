@@ -28,6 +28,8 @@ public class ChatHistoryPayloadCodec {
     };
     private static final TypeReference<List<ChatTraceStep>> TRACE_TYPE = new TypeReference<>() {
     };
+    private static final TypeReference<Map<String, Object>> CHART_OPTION_TYPE = new TypeReference<>() {
+    };
 
     private final ObjectMapper objectMapper;
 
@@ -41,7 +43,23 @@ public class ChatHistoryPayloadCodec {
      * @date 2026-04-07
      */
     public String encode(List<Map<String, Object>> data, List<ChatTraceStep> trace) {
-        ChatHistoryPayload payload = new ChatHistoryPayload(normalizeData(data), normalizeTrace(trace));
+        return encode(data, trace, null);
+    }
+
+    /**
+     * 编码历史结果、执行轨迹与服务端受控图表配置。
+     *
+     * @param data        查询结果
+     * @param trace       执行轨迹
+     * @param chartOption 服务端图表配置（可空）
+     * @return JSON 文本
+     */
+    public String encode(
+            List<Map<String, Object>> data,
+            List<ChatTraceStep> trace,
+            Map<String, Object> chartOption
+    ) {
+        ChatHistoryPayload payload = new ChatHistoryPayload(normalizeData(data), normalizeTrace(trace), chartOption);
         try {
             return objectMapper.writeValueAsString(payload);
         } catch (Exception ex) {
@@ -83,6 +101,29 @@ public class ChatHistoryPayloadCodec {
             return Collections.emptyList();
         }
         return convertTrace(root.get("trace"));
+    }
+
+    /**
+     * 解码服务端图表配置，旧版记录或缺失时返回 null。
+     *
+     * @param json JSON 文本
+     * @return ECharts 配置对象，无有效配置时返回 null
+     */
+    public Map<String, Object> decodeChartOption(String json) {
+        JsonNode root = readTree(json);
+        if (root == null || root.isNull() || root.isArray()) {
+            return null;
+        }
+        JsonNode node = root.get("chartOption");
+        if (node == null || node.isNull() || !node.isObject()) {
+            return null;
+        }
+        try {
+            return objectMapper.convertValue(node, CHART_OPTION_TYPE);
+        } catch (IllegalArgumentException ex) {
+            log.warn("历史记录图表配置转换失败: {}", ex.getMessage());
+            return null;
+        }
     }
 
     private JsonNode readTree(String json) {

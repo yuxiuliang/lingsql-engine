@@ -161,6 +161,55 @@ class ChatMemoryServiceTest {
         assertFalse(prompt.contains("last_seen_id"));
     }
 
+    @Test
+    void shouldResolveEntityReferenceWithBacktickQuotedMysqlTable() {
+        when(metadataCacheService.getCachedSchema(TENANT_ID)).thenReturn(List.of(
+                table("device", true, "id", "name")
+        ));
+        ChatMemoryService service = createService();
+
+        service.saveSuccessExchange(TENANT_ID, "查询设备", "共 1 台设备",
+                "SELECT `id`, `name` FROM `biz_db`.`device` LIMIT 10",
+                List.of(Map.of("id", 99, "name", "A")));
+
+        String prompt = service.getHistoryPrompt();
+
+        assertTrue(prompt.contains("实体引用: 表=device, 主键字段=id, 值=99, 结果行数=1"));
+    }
+
+    @Test
+    void shouldFailClosedAndDropEntityReferenceWhenSchemaCacheUnavailableAtReadTime() {
+        when(metadataCacheService.getCachedSchema(TENANT_ID)).thenReturn(List.of(
+                table("device", true, "id", "name")
+        ));
+        ChatMemoryService service = createService();
+        service.saveSuccessExchange(TENANT_ID, "查询设备", "共 1 台设备",
+                "SELECT id, name FROM device", List.of(Map.of("id", 7, "name", "A")));
+
+        when(metadataCacheService.getCachedSchema(TENANT_ID)).thenReturn(null);
+        String prompt = service.getHistoryPrompt();
+
+        assertFalse(prompt.contains("实体引用"));
+        assertFalse(prompt.contains("last_seen_id"));
+    }
+
+    @Test
+    void shouldReadAndWriteExplicitContextWithoutDependingOnThreadLocal() {
+        TenantContext.clear();
+        when(metadataCacheService.getCachedSchema("TENANT_B")).thenReturn(List.of(
+                table("device", true, "id", "name")
+        ));
+        ChatMemoryService service = createService();
+
+        service.saveSuccessExchange("TENANT_B", 2002L, "conv-explicit", "查询设备", "共 1 台设备",
+                "SELECT `id`, `name` FROM `device`", List.of(Map.of("id", 18, "name", "B")));
+
+        String prompt = service.getHistoryPrompt("TENANT_B", 2002L, "conv-explicit");
+
+        assertTrue(prompt.contains("User: 查询设备"));
+        assertTrue(prompt.contains("实体引用: 表=device, 主键字段=id, 值=18, 结果行数=1"));
+    }
+
     private ChatMemoryService createService() {
         return new ChatMemoryService(redisTemplate, new ObjectMapper(), properties, metadataCacheService);
     }

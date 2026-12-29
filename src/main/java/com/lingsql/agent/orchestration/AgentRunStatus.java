@@ -14,5 +14,19 @@ public enum AgentRunStatus {
     /** 已提交人工审批，审批通过并续跑前不产生模型调用与 SQL 执行。 */
     PENDING_APPROVAL,
     /** 核心查询未成功。 */
-    FAILED
+    FAILED;
+
+    /**
+     * 映射为面向前端问答响应的公开运行状态码。
+     *
+     * @return 公开运行状态（COMPLETED / DEGRADED / AWAITING_APPROVAL / FAILED）
+     */
+    public String toPublicRunStatus() {
+        return switch (this) {
+            case SUCCEEDED -> "COMPLETED";
+            case SUCCEEDED_WITH_DEGRADATION -> "DEGRADED";
+            case PENDING_APPROVAL -> "AWAITING_APPROVAL";
+            case FAILED -> "FAILED";
+        };
+    }
 }

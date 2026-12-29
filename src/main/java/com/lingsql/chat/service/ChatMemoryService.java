@@ -76,7 +76,7 @@ public class ChatMemoryService {
     }
 
     /**
-     * 保存成功的对话上下文。
+     * 保存成功的对话上下文（从当前线程上下文读取用户与会话标识）。
      *
      * @param tenantId 租户标识
      * @param question 用户问题
@@ -88,7 +88,32 @@ public class ChatMemoryService {
      */
     public void saveSuccessExchange(String tenantId, String question, String answer, String sql, List<Map<String, Object>> data) {
         SessionInfo sessionInfo = TenantContext.getSessionInfo();
-        String combinedSessionId = resolveCombinedSessionId(sessionInfo);
+        String resolvedTenantId = StringUtils.hasText(tenantId)
+                ? tenantId
+                : (sessionInfo == null ? null : sessionInfo.tenantId());
+        Long userId = sessionInfo == null ? null : sessionInfo.userId();
+        saveSuccessExchange(resolvedTenantId, userId, TenantContext.getConversationId(), question, answer, sql, data);
+    }
+
+    /**
+     * 使用显式租户、用户与会话上下文保存成功的对话记录，避免审批续跑等跨线程场景依赖可变 ThreadLocal。
+     *
+     * @param tenantId       租户标识
+     * @param userId         用户标识
+     * @param conversationId 对话会话标识
+     * @param question       用户问题
+     * @param answer         AI 答复
+     * @param sql            成功执行 SQL
+     * @param data           查询结果
+     */
+    public void saveSuccessExchange(String tenantId,
+                                    Long userId,
+                                    String conversationId,
+                                    String question,
+                                    String answer,
+                                    String sql,
+                                    List<Map<String, Object>> data) {
+        String combinedSessionId = resolveCombinedSessionId(tenantId, userId, conversationId);
         if (!StringUtils.hasText(combinedSessionId)) {
             return;
         }
@@ -98,7 +123,7 @@ public class ChatMemoryService {
         if (!StringUtils.hasText(sql)) {
             return;
         }
-        String resolvedTenantId = StringUtils.hasText(tenantId) ? tenantId : sessionInfo.tenantId();
+        String resolvedTenantId = tenantId.trim();
         ChatEntityReference reference = resolveEntityReference(resolvedTenantId, sql, data);
         ChatMemoryMessage userMessage = ChatMemoryMessage.user(maskSensitive(question));
         ChatMemoryMessage aiMessage = ChatMemoryMessage.assistant(maskSensitive(answer), maskSensitive(sql), reference);
@@ -107,7 +132,7 @@ public class ChatMemoryService {
     }
 
     /**
-     * 获取历史对话 Prompt。
+     * 获取当前线程上下文的历史对话 Prompt。
      *
      * @return 历史 Prompt
      * @author 余炘洋
@@ -115,7 +140,22 @@ public class ChatMemoryService {
      */
     public String getHistoryPrompt() {
         SessionInfo sessionInfo = TenantContext.getSessionInfo();
-        String combinedSessionId = resolveCombinedSessionId(sessionInfo);
+        if (sessionInfo == null) {
+            return "";
+        }
+        return getHistoryPrompt(sessionInfo.tenantId(), sessionInfo.userId(), TenantContext.getConversationId());
+    }
+
+    /**
+     * 使用显式租户、用户与会话标识读取历史对话 Prompt，适用于审批续跑、记忆候选提炼与受控编排。
+     *
+     * @param tenantId       租户标识
+     * @param userId         用户标识
+     * @param conversationId 对话会话标识
+     * @return 历史 Prompt；缺少上下文或无记录时返回空串
+     */
+    public String getHistoryPrompt(String tenantId, Long userId, String conversationId) {
+        String combinedSessionId = resolveCombinedSessionId(tenantId, userId, conversationId);
         if (!StringUtils.hasText(combinedSessionId)) {
             return "";
         }
@@ -132,8 +172,8 @@ public class ChatMemoryService {
             }
             messages.add(message);
         }
-        String tenantId = sessionInfo == null ? null : sessionInfo.tenantId();
-        List<TableInfo> schemaSnapshot = resolveSchemaSnapshot(tenantId, messages);
+        String normalizedTenantId = tenantId == null ? null : tenantId.trim();
+        List<TableInfo> schemaSnapshot = resolveSchemaSnapshot(normalizedTenantId, messages);
         StringBuilder sb = new StringBuilder();
         for (ChatMemoryMessage message : messages) {
             String content = maskSensitive(message.getContent());
@@ -148,9 +188,19 @@ public class ChatMemoryService {
             if (StringUtils.hasText(message.getSql())) {
                 sb.append("SQL: ").append(maskSensitive(message.getSql())).append("\n");
             }
-            appendEntityReference(sb, tenantId, schemaSnapshot, message);
+            appendEntityReference(sb, normalizedTenantId, schemaSnapshot, message);
         }
         return sb.toString().trim();
+    }
+
+    /**
+     * 对外暴露与会话记忆一致的提示词注入关键词脱敏，供候选记忆回退拼装复用。
+     *
+     * @param text 原始文本
+     * @return 脱敏文本
+     */
+    public String maskSensitiveText(String text) {
+        return maskSensitive(text);
     }
 
     /**
@@ -193,8 +243,14 @@ public class ChatMemoryService {
         }
         String mainTable = resolveMainTableName(sql);
         String primaryKey = resolvePrimaryKey(tenantId, mainTable);
-        String columnName = StringUtils.hasText(primaryKey) ? primaryKey : resolveFallbackColumn(firstRow);
-        String value = sanitizeEntityValue(resolveValueByColumn(firstRow, columnName));
+        String columnName = primaryKey;
+        String value = StringUtils.hasText(columnName)
+                ? sanitizeEntityValue(resolveValueByColumn(firstRow, columnName))
+                : null;
+        if (!StringUtils.hasText(value)) {
+            columnName = resolveFallbackColumn(firstRow);
+            value = sanitizeEntityValue(resolveValueByColumn(firstRow, columnName));
+        }
         if (!StringUtils.hasText(value) || !isEntityBoundToSchema(tenantId, mainTable, columnName)) {
             return null;
         }
@@ -290,7 +346,7 @@ public class ChatMemoryService {
     }
 
     /**
-     * 回查实体引用是否仍存在于元数据快照；快照不可用时保留引用。
+     * 回查实体引用是否仍存在于元数据快照；快照不可用时 fail-closed 拒绝注入，防止过期/越权标识符进入提示词。
      *
      * @param schemaSnapshot 表结构快照
      * @param tableName      表名
@@ -301,7 +357,7 @@ public class ChatMemoryService {
      */
     private boolean isReferenceVisibleInSchema(List<TableInfo> schemaSnapshot, String tableName, String columnName) {
         if (schemaSnapshot == null || schemaSnapshot.isEmpty()) {
-            return true;
+            return false;
         }
         for (TableInfo table : schemaSnapshot) {
             if (table == null || !StringUtils.hasText(table.getTableName())
@@ -382,12 +438,28 @@ public class ChatMemoryService {
             Select select = (Select) CCJSqlParserUtil.parse(sql);
             PlainSelect plainSelect = select.getPlainSelect();
             if (plainSelect != null && plainSelect.getFromItem() instanceof net.sf.jsqlparser.schema.Table table) {
-                return table.getName();
+                return normalizeTableIdentifier(table.getName());
             }
         } catch (Exception ex) {
             log.debug("解析主表失败: {}", ex.getMessage());
         }
         return null;
+    }
+
+    /**
+     * 规范化 SQL 表标识符：剥离 MySQL 反引号与 ANSI 双引号，并去除库名前缀。
+     *
+     * @param rawName 原始表名
+     * @return 规范化后的表名
+     */
+    private String normalizeTableIdentifier(String rawName) {
+        if (!StringUtils.hasText(rawName)) {
+            return null;
+        }
+        String stripped = rawName.replace("`", "").replace("\"", "").trim();
+        int dotIndex = stripped.lastIndexOf('.');
+        String tableOnly = dotIndex > -1 ? stripped.substring(dotIndex + 1).trim() : stripped;
+        return sanitizeIdentifier(tableOnly);
     }
 
     /**
@@ -508,13 +580,16 @@ public class ChatMemoryService {
         if (sessionInfo == null) {
             return null;
         }
-        String combinedSessionId = sessionInfo.getCombinedSessionId();
-        String conversationId = TenantContext.getConversationId();
+        return resolveCombinedSessionId(sessionInfo.tenantId(), sessionInfo.userId(), TenantContext.getConversationId());
+    }
+
+    private String resolveCombinedSessionId(String tenantId, Long userId, String conversationId) {
+        if (!StringUtils.hasText(tenantId) || userId == null) {
+            return null;
+        }
+        String combinedSessionId = tenantId.trim() + ":" + userId;
         if (!StringUtils.hasText(conversationId)) {
             return combinedSessionId;
-        }
-        if (!StringUtils.hasText(combinedSessionId)) {
-            return null;
         }
         return combinedSessionId + ":" + conversationId.trim();
     }
