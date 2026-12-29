@@ -1,6 +1,8 @@
 package com.lingsql.web;
 
 import com.lingsql.audit.service.AuditOperationExecutor;
+import com.lingsql.common.exception.BizException;
+import com.lingsql.common.exception.ErrorCode;
 import com.lingsql.common.result.ApiResponse;
 import com.lingsql.common.result.PageResult;
 import com.lingsql.employee.DigitalEmployeeRunRecorder;
@@ -128,7 +130,7 @@ public class DigitalEmployeeAdminController {
     @PutMapping("/{id}")
     @PreAuthorize("hasAuthority('ADMIN:DIGITAL_EMPLOYEE:WRITE')")
     public ApiResponse<DigitalEmployeeView> update(@PathVariable Long id,
-                                                   @RequestBody DigitalEmployeeUpdateRequest request,
+                                                   @Valid @RequestBody DigitalEmployeeUpdateRequest request,
                                                    HttpServletRequest http) {
         if (!isSysAdmin()) {
             return ApiResponse.forbidden("无权限访问");
@@ -180,13 +182,11 @@ public class DigitalEmployeeAdminController {
     @PostMapping("/{id}/run")
     @PreAuthorize("hasAuthority('ADMIN:DIGITAL_EMPLOYEE:RUN')")
     public ApiResponse<DigitalEmployeeRunResult> run(@PathVariable Long id,
-                                                     @RequestBody(required = false) DigitalEmployeeRunRequest request,
+                                                     @Valid @RequestBody(required = false) DigitalEmployeeRunRequest request,
                                                      HttpServletRequest http) {
         if (!isSysAdmin()) {
             return ApiResponse.forbidden("无权限访问");
         }
-        // 手动执行的失败往往发生在事务提交时（UnexpectedRollbackException），
-        // 那一刻已经跳出 service 方法体，只有在这层事务边界之外才能接住并留痕。
         try {
             return auditOperationExecutor.execute(
                     "DIGITAL_EMPLOYEE_RUN",
@@ -204,14 +204,21 @@ public class DigitalEmployeeAdminController {
     /**
      * 记录手动执行失败，绝不让记账本身掩盖原始异常。
      *
+     * <p>参数校验失败或员工不存在/停用等前置拒绝不计入运行日志，
+     * 其他异常经 {@link DigitalEmployeeRunRecorder} 归类脱敏后独立事务落库。</p>
+     *
      * @param employeeId 员工ID
      * @param cause      原始异常
      * @author 余炘洋
      * @date 2026-10-26
      */
     private void recordManualFailureQuietly(Long employeeId, RuntimeException cause) {
+        if (cause instanceof BizException biz
+                && (biz.getErrorCode() == ErrorCode.INVALID_PARAM || biz.getErrorCode() == ErrorCode.NOT_FOUND)) {
+            return;
+        }
         try {
-            Long runLogId = runRecorder.recordManualFailure(employeeId, cause.getMessage());
+            Long runLogId = runRecorder.recordManualFailureCause(employeeId, cause);
             log.info("手动执行失败已记账: employeeId={}, runLogId={}", employeeId, runLogId);
         } catch (Exception recordEx) {
             log.error("手动执行失败记账失败: employeeId={}", employeeId, recordEx);

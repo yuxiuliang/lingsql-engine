@@ -53,13 +53,18 @@ public class DigitalEmployeeScheduler {
             if (dueTime == null) {
                 continue;
             }
+            int claimed = digitalEmployeeRepository.claimScheduleSlot(employee.getId(), dueTime, now);
+            if (claimed <= 0) {
+                log.debug("数字员工定时槽已被其他实例抢占或状态变更，跳过本次触发: employeeId={}, dueTime={}",
+                        employee.getId(), dueTime);
+                continue;
+            }
             try {
                 digitalEmployeeService.runScheduled(employee.getId(), dueTime);
             } catch (Exception ex) {
-                log.warn("数字员工定时执行失败: employeeId={}, employeeName={}, message={}",
-                        employee.getId(), employee.getEmployeeName(), ex.getMessage());
-                // 失败必须落到独立事务里：runScheduled 的事务此时已 rollback-only，
-                // 日志与游标都会随之丢弃，调度器会每 15 秒重试同一个到期时间且不留任何记录。
+                log.warn("数字员工定时执行失败: employeeId={}, employeeName={}, reason={}",
+                        employee.getId(), employee.getEmployeeName(), ex.getClass().getSimpleName());
+                // 失败落到独立事务：游标虽已被抢占推进，仍须落地脱敏后的失败运行日志供管理端排障。
                 recordFailureQuietly(employee, dueTime, ex);
             }
         }
@@ -76,7 +81,7 @@ public class DigitalEmployeeScheduler {
      */
     private void recordFailureQuietly(DigitalEmployee employee, LocalDateTime dueTime, Exception cause) {
         try {
-            Long runLogId = runRecorder.recordScheduledFailure(employee.getId(), dueTime, cause.getMessage());
+            Long runLogId = runRecorder.recordScheduledFailureCause(employee.getId(), dueTime, cause);
             log.info("数字员工失败已记账: employeeId={}, runLogId={}", employee.getId(), runLogId);
         } catch (Exception recordEx) {
             log.error("数字员工失败记账失败: employeeId={}", employee.getId(), recordEx);

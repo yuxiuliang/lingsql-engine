@@ -63,6 +63,7 @@ public class AdminSpaController {
             // 表现为"从菜单点进去正常，一刷新就成一段 JSON"。
             // 两份清单从此必须完全一致，由 AdminSpaRouteConsistencyTest 守住。
             "/approval",
+            "/knowledge",
             "/memory",
             "/memory-admin",
             "/menu",

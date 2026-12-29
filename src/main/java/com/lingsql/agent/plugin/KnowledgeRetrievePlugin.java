@@ -2,6 +2,7 @@ package com.lingsql.agent.plugin;
 
 import com.lingsql.agent.orchestration.AgentExecutionContext;
 import com.lingsql.agent.orchestration.AgentRunControl;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -14,12 +15,13 @@ import java.util.List;
  * 以保证注入模型的每段知识都能被追溯到具体文档版本；知识内容只作为参考数据，
  * 不得覆盖系统安全策略，也不得作为数据权限依据。</p>
  *
- * <p>语料提供者按 Spring 装配顺序取第一个可用实现：配置向量库时优先使用向量语义检索，
- * 否则回落到数据库关键词检索；两者都不可用时 fail-closed，只报告受控的“无可用语料”状态。</p>
+ * <p>语料提供者按 Spring {@code @Order} 装配顺序依次尝试：配置向量库时优先使用向量语义检索，
+ * 当向量库发生异常时自动容错降级到数据库关键词检索；所有提供者均不可用时 fail-closed。</p>
  *
  * @author 余炘洋
  * @date 2026-10-05
  */
+@Slf4j
 @Service
 public class KnowledgeRetrievePlugin implements IAgentPlugin<KnowledgeRetrievePlugin.Request, KnowledgeRetrievePlugin.Result> {
 
@@ -84,12 +86,30 @@ public class KnowledgeRetrievePlugin implements IAgentPlugin<KnowledgeRetrievePl
         if (context == null || !StringUtils.hasText(context.tenantId())) {
             throw new AgentPluginException(AgentPluginFailureReason.CONTRACT_VIOLATION, "知识检索必须显式携带租户标识");
         }
-        KnowledgeCorpusProvider provider = resolveProvider();
-        if (provider == null) {
+        List<KnowledgeCorpusProvider> activeProviders = resolveProviders();
+        if (activeProviders.isEmpty()) {
             return new Result(false, "NO_CORPUS_CONFIGURED", List.of());
         }
         int topK = Math.min(Math.max(input.maxResults(), 1), MAX_RESULTS);
-        Result result = provider.retrieve(context.tenantId(), input.query(), topK);
+        for (int index = 0; index < activeProviders.size(); index++) {
+            KnowledgeCorpusProvider provider = activeProviders.get(index);
+            control.assertWithinDeadline();
+            try {
+                Result result = provider.retrieve(context.tenantId(), input.query(), topK);
+                return sanitizeResult(result, topK);
+            } catch (RuntimeException exception) {
+                boolean hasFallback = index + 1 < activeProviders.size();
+                log.warn("知识语料提供者检索异常{}: tenantId={}, provider={}, reason={}",
+                        hasFallback ? "，将降级尝试下一提供者" : "，无可用回落提供者",
+                        context.tenantId(),
+                        provider.getClass().getSimpleName(),
+                        exception.getClass().getSimpleName());
+            }
+        }
+        return new Result(false, "PROVIDER_UNAVAILABLE", List.of());
+    }
+
+    private Result sanitizeResult(Result result, int topK) {
         if (result == null || result.hits() == null) {
             return new Result(false, "NO_HIT", List.of());
         }
@@ -100,27 +120,27 @@ public class KnowledgeRetrievePlugin implements IAgentPlugin<KnowledgeRetrievePl
         String status = StringUtils.hasText(result.status())
                 ? result.status()
                 : (sanitized.isEmpty() ? "NO_HIT" : "OK");
+        if (sanitized.isEmpty() && "OK".equalsIgnoreCase(status)) {
+            status = "NO_HIT";
+        }
         return new Result(!sanitized.isEmpty(), status, sanitized);
     }
 
     /**
-     * 选取语料提供者：取装配顺序中的第一个实现。
+     * 按装配顺序提取所有非空语料提供者，用于容错回落。
      *
-     * @return 语料提供者，未装配时为 null
+     * @return 有序语料提供者列表
      * @author 余炘洋
-     * @date 2026-10-19
+     * @date 2026-10-28
      */
-    private KnowledgeCorpusProvider resolveProvider() {
-        for (KnowledgeCorpusProvider provider : corpusProviders) {
-            if (provider != null) {
-                return provider;
-            }
-        }
-        return null;
+    private List<KnowledgeCorpusProvider> resolveProviders() {
+        return corpusProviders.stream()
+                .filter(provider -> provider != null)
+                .toList();
     }
 
     /**
-     * 校验命中条目是否具备可追溯的溯源信息。
+     * 校验命中条目是否具备完整可追溯的溯源信息（文档标识、标题、版本、来源、正文缺一不可）。
      *
      * @param hit 命中条目
      * @return 是否允许返回
@@ -131,6 +151,7 @@ public class KnowledgeRetrievePlugin implements IAgentPlugin<KnowledgeRetrievePl
         return hit != null
                 && StringUtils.hasText(hit.documentId())
                 && StringUtils.hasText(hit.title())
+                && StringUtils.hasText(hit.version())
                 && StringUtils.hasText(hit.source())
                 && StringUtils.hasText(hit.snippet());
     }

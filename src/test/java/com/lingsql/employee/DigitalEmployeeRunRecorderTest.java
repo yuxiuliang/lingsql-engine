@@ -1,5 +1,10 @@
 package com.lingsql.employee;
 
+import com.lingsql.agent.plugin.AgentPluginException;
+import com.lingsql.agent.plugin.AgentPluginFailureReason;
+import com.lingsql.billing.invocation.PhysicalBillingException;
+import com.lingsql.common.exception.BizException;
+import com.lingsql.common.exception.ErrorCode;
 import com.lingsql.employee.entity.DigitalEmployee;
 import com.lingsql.employee.entity.DigitalEmployeeRunLog;
 import com.lingsql.employee.repository.DigitalEmployeeRepository;
@@ -12,6 +17,7 @@ import java.time.LocalDateTime;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
@@ -130,5 +136,44 @@ class DigitalEmployeeRunRecorderTest {
         assertEquals(0, logCaptor.getValue().getSuccess());
         assertEquals(scheduleCursor, employee.getLastScheduleTime(), "手动执行不得改动定时游标");
         assertEquals(2L, employee.getRunCount());
+    }
+
+    @Test
+    void shouldMaskRawDatabaseAndFrameworkExceptions() {
+        DigitalEmployeeRepository employeeRepository = Mockito.mock(DigitalEmployeeRepository.class);
+        DigitalEmployeeRunLogRepository runLogRepository = Mockito.mock(DigitalEmployeeRunLogRepository.class);
+        DigitalEmployeeRunRecorder recorder = new DigitalEmployeeRunRecorder(employeeRepository, runLogRepository);
+
+        DigitalEmployee employee = new DigitalEmployee();
+        employee.setId(10L);
+        employee.setTenantId("demo_sales");
+        Mockito.when(employeeRepository.findById(10L)).thenReturn(Optional.of(employee));
+        Mockito.when(runLogRepository.save(Mockito.any(DigitalEmployeeRunLog.class))).thenAnswer(invocation -> {
+            DigitalEmployeeRunLog log = invocation.getArgument(0);
+            log.setId(101L);
+            return log;
+        });
+        Mockito.when(employeeRepository.save(Mockito.any(DigitalEmployee.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        RuntimeException rawDb = new RuntimeException(
+                "StatementCallback; bad SQL grammar [SELECT secret FROM t_internal]; Unknown column 'secret'");
+        recorder.recordScheduledFailureCause(10L, LocalDateTime.of(2026, 10, 28, 9, 0, 0), rawDb);
+
+        ArgumentCaptor<DigitalEmployeeRunLog> logCaptor = ArgumentCaptor.forClass(DigitalEmployeeRunLog.class);
+        Mockito.verify(runLogRepository).save(logCaptor.capture());
+        assertEquals("数字员工执行失败，请检查任务配置", logCaptor.getValue().getErrorMessage());
+        assertFalse(employee.getLastErrorMessage().contains("SELECT"));
+
+        assertEquals("数字员工执行失败，请检查任务配置", recorder.classifyFailure(
+                new RuntimeException("Transaction silently rolled back because it has been marked as rollback-only")));
+        assertEquals("模型计费或配额校验未完成，请核对租户余额与计费状态",
+                recorder.classifyFailure(new PhysicalBillingException("UNKNOWN")));
+        assertEquals("租户数据源配置不存在",
+                recorder.classifyFailure(new BizException(ErrorCode.TENANT_DB_CONFIG_NOT_FOUND, "missing")));
+        assertEquals("查询未通过安全合规校验，已拦截执行",
+                recorder.classifyFailure(new BizException(ErrorCode.SECURITY_WRITE_BLOCKED, "blocked")));
+        assertEquals("数字员工执行超时，请缩小查询范围或稍后重试",
+                recorder.classifyFailure(new AgentPluginException(AgentPluginFailureReason.DEADLINE_EXCEEDED, "timeout")));
     }
 }

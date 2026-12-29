@@ -8,6 +8,8 @@ import com.lingsql.agent.plugin.AgentPluginExecutor;
 import com.lingsql.agent.plugin.AgentPluginFailureReason;
 import com.lingsql.billing.invocation.PhysicalBillingException;
 import com.lingsql.common.pagination.PageParamResolver;
+import com.lingsql.context.SessionInfo;
+import com.lingsql.context.TenantContext;
 import com.lingsql.employee.entity.DigitalEmployee;
 import com.lingsql.employee.entity.DigitalEmployeeRunLog;
 import com.lingsql.employee.model.DigitalEmployeeCreateRequest;
@@ -23,13 +25,20 @@ import com.lingsql.ops.model.AlertDispatchChannelResult;
 import com.lingsql.ops.model.AlertDispatchResult;
 import com.lingsql.tenant.entity.TenantInfo;
 import com.lingsql.tenant.repository.TenantRepository;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -45,6 +54,11 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 
 class DigitalEmployeeServiceTest {
+
+    @AfterEach
+    void tearDown() {
+        TenantContext.clear();
+    }
 
     @Test
     void shouldGenerateEmployeeCodeWhenCreateRequestCodeIsNull() {
@@ -184,8 +198,6 @@ class DigitalEmployeeServiceTest {
         when(pluginExecutor.execute(eq(SmartSqlExecutor.PLUGIN_ID), any(AgentExecutionContext.class),
                 any(AgentRunControl.class), any(SqlQueryTask.class), eq(SqlExecutionResult.class)))
                 .thenThrow(new RuntimeException("JDBC timeout"));
-        when(resultRefiner.refine(any(AgentExecutionContext.class), anyString(), any(SqlExecutionResult.class)))
-                .thenReturn("执行失败，请稍后重试");
         when(runLogRepository.save(any(DigitalEmployeeRunLog.class))).thenAnswer(invocation -> {
             DigitalEmployeeRunLog log = invocation.getArgument(0);
             log.setId(100L);
@@ -207,6 +219,9 @@ class DigitalEmployeeServiceTest {
         assertNotNull(result);
         assertFalse(Boolean.TRUE.equals(result.getSuccess()));
         assertEquals("数字员工执行失败，请检查任务配置", result.getErrorMessage());
+        assertEquals("数字员工执行失败，请检查任务配置", result.getAnswer());
+        // AGENTS.md §5：失败结果不得进入业务分析师模型
+        Mockito.verifyNoInteractions(resultRefiner);
 
         ArgumentCaptor<DigitalEmployee> employeeCaptor = ArgumentCaptor.forClass(DigitalEmployee.class);
         Mockito.verify(employeeRepository, Mockito.atLeastOnce()).save(employeeCaptor.capture());
@@ -474,5 +489,265 @@ class DigitalEmployeeServiceTest {
                 () -> service.run(12L, new DigitalEmployeeRunRequest()));
         assertEquals("计费结果不确定", thrown.getMessage());
         Mockito.verifyNoInteractions(runLogRepository);
+    }
+
+    @Test
+    void shouldIsolateTenantContextWithoutLeakingAdminUserIdOrConversationId() {
+        DigitalEmployeeRepository employeeRepository = Mockito.mock(DigitalEmployeeRepository.class);
+        DigitalEmployeeRunLogRepository runLogRepository = Mockito.mock(DigitalEmployeeRunLogRepository.class);
+        AgentPluginExecutor pluginExecutor = Mockito.mock(AgentPluginExecutor.class);
+        ResultRefiner resultRefiner = Mockito.mock(ResultRefiner.class);
+        PageParamResolver pageParamResolver = Mockito.mock(PageParamResolver.class);
+        OpsAlertService opsAlertService = Mockito.mock(OpsAlertService.class);
+        TenantRepository tenantRepository = Mockito.mock(TenantRepository.class);
+
+        DigitalEmployee employee = new DigitalEmployee();
+        employee.setId(13L);
+        employee.setTenantId("TENANT_TARGET");
+        employee.setEmployeeCode("EMP013");
+        employee.setEmployeeName("上下文隔离助手");
+        employee.setDefaultQuestion("统计订单数");
+        employee.setStatus(1);
+        employee.setIsDeleted(0);
+
+        AtomicReference<String> capturedTenant = new AtomicReference<>();
+        AtomicReference<Long> capturedUserId = new AtomicReference<>(999L);
+        AtomicReference<String> capturedConvId = new AtomicReference<>("dirty");
+
+        when(employeeRepository.findByIdAndIsDeleted(eq(13L), eq(0))).thenReturn(Optional.of(employee));
+        when(pluginExecutor.execute(eq(SmartSqlExecutor.PLUGIN_ID), any(AgentExecutionContext.class),
+                any(AgentRunControl.class), any(SqlQueryTask.class), eq(SqlExecutionResult.class)))
+                .thenAnswer(invocation -> {
+                    capturedTenant.set(TenantContext.getTenantId());
+                    capturedUserId.set(TenantContext.getUserId());
+                    capturedConvId.set(TenantContext.getConversationId());
+                    return SqlExecutionResult.success("SELECT COUNT(*) AS cnt FROM orders LIMIT 100", List.of(Map.of("cnt", 5)));
+                });
+        when(resultRefiner.refine(any(AgentExecutionContext.class), anyString(), any(SqlExecutionResult.class)))
+                .thenReturn("订单数为 5");
+        when(runLogRepository.save(any(DigitalEmployeeRunLog.class))).thenAnswer(invocation -> {
+            DigitalEmployeeRunLog log = invocation.getArgument(0);
+            log.setId(113L);
+            return log;
+        });
+        when(employeeRepository.save(any(DigitalEmployee.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        TenantContext.setSessionInfo(new SessionInfo("ADMIN_TENANT", 888L));
+        TenantContext.setConversationId("admin-conv-1");
+
+        DigitalEmployeeService service = new DigitalEmployeeService(
+                employeeRepository, runLogRepository, pluginExecutor, resultRefiner,
+                pageParamResolver, opsAlertService, tenantRepository);
+        service.run(13L, new DigitalEmployeeRunRequest());
+
+        assertEquals("TENANT_TARGET", capturedTenant.get());
+        assertNull(capturedUserId.get(), "手动执行数字员工不得携带管理员 userId");
+        assertNull(capturedConvId.get(), "手动执行数字员工不得携带管理员 conversationId");
+        assertEquals("ADMIN_TENANT", TenantContext.getTenantId(), "执行结束后必须精确还原调用方租户");
+        assertEquals(888L, TenantContext.getUserId(), "执行结束后必须精确还原调用方 userId");
+        assertEquals("admin-conv-1", TenantContext.getConversationId(), "执行结束后必须精确还原 conversationId");
+    }
+
+    @Test
+    void shouldForceManualTriggerSourceEvenIfClientSpoofsScheduled() {
+        DigitalEmployeeRepository employeeRepository = Mockito.mock(DigitalEmployeeRepository.class);
+        DigitalEmployeeRunLogRepository runLogRepository = Mockito.mock(DigitalEmployeeRunLogRepository.class);
+        AgentPluginExecutor pluginExecutor = Mockito.mock(AgentPluginExecutor.class);
+        ResultRefiner resultRefiner = Mockito.mock(ResultRefiner.class);
+        PageParamResolver pageParamResolver = Mockito.mock(PageParamResolver.class);
+        OpsAlertService opsAlertService = Mockito.mock(OpsAlertService.class);
+        TenantRepository tenantRepository = Mockito.mock(TenantRepository.class);
+
+        DigitalEmployee employee = new DigitalEmployee();
+        employee.setId(14L);
+        employee.setTenantId("TENANT_G");
+        employee.setEmployeeCode("EMP014");
+        employee.setEmployeeName("防伪造助手");
+        employee.setDefaultQuestion("统计订单数");
+        employee.setStatus(1);
+        employee.setAlertEnabled(1);
+        employee.setAlertRuleType("RESULT_ROWS_GT");
+        employee.setAlertThreshold(0);
+        employee.setPushEnabled(1);
+        employee.setPushChannels("dingtalk");
+        employee.setIsDeleted(0);
+
+        when(employeeRepository.findByIdAndIsDeleted(eq(14L), eq(0))).thenReturn(Optional.of(employee));
+        when(pluginExecutor.execute(eq(SmartSqlExecutor.PLUGIN_ID), any(AgentExecutionContext.class),
+                any(AgentRunControl.class), any(SqlQueryTask.class), eq(SqlExecutionResult.class)))
+                .thenReturn(SqlExecutionResult.success("SELECT COUNT(*) AS cnt FROM orders LIMIT 100", List.of(Map.of("cnt", 9))));
+        when(resultRefiner.refine(any(AgentExecutionContext.class), anyString(), any(SqlExecutionResult.class)))
+                .thenReturn("共 9 条");
+        when(runLogRepository.save(any(DigitalEmployeeRunLog.class))).thenAnswer(invocation -> {
+            DigitalEmployeeRunLog log = invocation.getArgument(0);
+            log.setId(114L);
+            return log;
+        });
+        when(employeeRepository.save(any(DigitalEmployee.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        DigitalEmployeeRunRequest request = new DigitalEmployeeRunRequest();
+        request.setTriggerSource("SCHEDULED");
+
+        DigitalEmployeeService service = new DigitalEmployeeService(
+                employeeRepository, runLogRepository, pluginExecutor, resultRefiner,
+                pageParamResolver, opsAlertService, tenantRepository);
+        DigitalEmployeeRunResult result = service.run(14L, request);
+
+        assertEquals("MANUAL", result.getTriggerSource());
+        Mockito.verifyNoInteractions(opsAlertService);
+    }
+
+    @Test
+    void shouldPreventSecondOrderTemplateInjectionAndStripInternalVariablesInCustomerPush() {
+        DigitalEmployeeRepository employeeRepository = Mockito.mock(DigitalEmployeeRepository.class);
+        DigitalEmployeeRunLogRepository runLogRepository = Mockito.mock(DigitalEmployeeRunLogRepository.class);
+        AgentPluginExecutor pluginExecutor = Mockito.mock(AgentPluginExecutor.class);
+        ResultRefiner resultRefiner = Mockito.mock(ResultRefiner.class);
+        PageParamResolver pageParamResolver = Mockito.mock(PageParamResolver.class);
+        OpsAlertService opsAlertService = Mockito.mock(OpsAlertService.class);
+        TenantRepository tenantRepository = Mockito.mock(TenantRepository.class);
+
+        DigitalEmployee employee = new DigitalEmployee();
+        employee.setId(15L);
+        employee.setTenantId("SECRET_TENANT");
+        employee.setEmployeeCode("EMP015");
+        employee.setEmployeeName("安全推送助手");
+        employee.setScenario("经营日报");
+        employee.setDefaultQuestion("统计销售额 {sql}");
+        employee.setStatus(1);
+        employee.setScheduleEnabled(1);
+        employee.setScheduleCron("0 0 8 * * ?");
+        employee.setPushEnabled(1);
+        employee.setPushChannels("dingtalk");
+        employee.setPushMaxRows(2);
+        employee.setPushTitleTemplate("{employeeName} - {tenantId} - {sql} - {pushChannels}");
+        employee.setPushMessageTemplate("问题：{question}；摘要：{answer}");
+        employee.setIsDeleted(0);
+
+        when(employeeRepository.findByIdAndIsDeleted(eq(15L), eq(0))).thenReturn(Optional.of(employee));
+        when(pluginExecutor.execute(eq(SmartSqlExecutor.PLUGIN_ID), any(AgentExecutionContext.class),
+                any(AgentRunControl.class), any(SqlQueryTask.class), eq(SqlExecutionResult.class)))
+                .thenReturn(SqlExecutionResult.success(
+                        "SELECT secret_col FROM internal_table WHERE tenant_id='SECRET_TENANT' LIMIT 100",
+                        List.of(Map.of("amount", 100))
+                ));
+        when(resultRefiner.refine(any(AgentExecutionContext.class), anyString(), any(SqlExecutionResult.class)))
+                .thenReturn("销售额 $100 \\ok，占位符 {employeeName} {sql} {tenantId}");
+        when(runLogRepository.save(any(DigitalEmployeeRunLog.class))).thenAnswer(invocation -> {
+            DigitalEmployeeRunLog log = invocation.getArgument(0);
+            log.setId(115L);
+            return log;
+        });
+        when(employeeRepository.save(any(DigitalEmployee.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(opsAlertService.sendAlertToChannelsWithResult(anyString(), anyString(), anyMap(), anyList(), anyString()))
+                .thenReturn(AlertDispatchResult.completed(true, List.of(
+                        AlertDispatchChannelResult.success("dingtalk", 200)
+                )));
+
+        DigitalEmployeeService service = new DigitalEmployeeService(
+                employeeRepository, runLogRepository, pluginExecutor, resultRefiner,
+                pageParamResolver, opsAlertService, tenantRepository);
+        service.runScheduled(15L, java.time.LocalDateTime.of(2026, 4, 16, 8, 0, 0));
+
+        ArgumentCaptor<String> titleCaptor = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> messageCaptor = ArgumentCaptor.forClass(String.class);
+        Mockito.verify(opsAlertService).sendAlertToChannelsWithResult(
+                titleCaptor.capture(), messageCaptor.capture(), anyMap(), anyList(), eq("INFO"));
+        assertFalse(titleCaptor.getValue().contains("SECRET_TENANT"), "不得替换 tenantId");
+        assertFalse(titleCaptor.getValue().contains("internal_table"), "不得替换 sql");
+        assertFalse(titleCaptor.getValue().contains("dingtalk"), "不得替换 pushChannels");
+        assertFalse(messageCaptor.getValue().contains("internal_table"), "answer 中的 {sql} 不得触发二阶注入");
+        assertFalse(messageCaptor.getValue().contains("SECRET_TENANT"), "answer 中的 {tenantId} 不得触发二阶注入");
+        assertTrue(messageCaptor.getValue().contains("$100 \\ok"), "含 $ 与反斜杠的答案必须原样保留");
+        assertTrue(messageCaptor.getValue().contains("{employeeName}"), "二阶占位符不得被再次替换");
+    }
+
+    @Test
+    void shouldExecuteLlmOutsideShortWriteTransaction() {
+        DigitalEmployeeRepository employeeRepository = Mockito.mock(DigitalEmployeeRepository.class);
+        DigitalEmployeeRunLogRepository runLogRepository = Mockito.mock(DigitalEmployeeRunLogRepository.class);
+        AgentPluginExecutor pluginExecutor = Mockito.mock(AgentPluginExecutor.class);
+        ResultRefiner resultRefiner = Mockito.mock(ResultRefiner.class);
+        PageParamResolver pageParamResolver = Mockito.mock(PageParamResolver.class);
+        OpsAlertService opsAlertService = Mockito.mock(OpsAlertService.class);
+        TenantRepository tenantRepository = Mockito.mock(TenantRepository.class);
+        PlatformTransactionManager txManager = Mockito.mock(PlatformTransactionManager.class);
+        when(txManager.getTransaction(any(TransactionDefinition.class))).thenReturn(new SimpleTransactionStatus());
+
+        ObjectProvider<PlatformTransactionManager> txProvider = new ObjectProvider<>() {
+            @Override
+            public PlatformTransactionManager getObject() {
+                return txManager;
+            }
+
+            @Override
+            public PlatformTransactionManager getIfAvailable() {
+                return txManager;
+            }
+        };
+
+        DigitalEmployee employee = new DigitalEmployee();
+        employee.setId(16L);
+        employee.setTenantId("TENANT_TX");
+        employee.setEmployeeCode("EMP016");
+        employee.setEmployeeName("短事务助手");
+        employee.setDefaultQuestion("统计订单");
+        employee.setStatus(1);
+        employee.setIsDeleted(0);
+
+        when(employeeRepository.findByIdAndIsDeleted(eq(16L), eq(0))).thenReturn(Optional.of(employee));
+        when(pluginExecutor.execute(eq(SmartSqlExecutor.PLUGIN_ID), any(AgentExecutionContext.class),
+                any(AgentRunControl.class), any(SqlQueryTask.class), eq(SqlExecutionResult.class)))
+                .thenReturn(SqlExecutionResult.success("SELECT 1 LIMIT 1", List.of(Map.of("v", 1))));
+        when(resultRefiner.refine(any(AgentExecutionContext.class), anyString(), any(SqlExecutionResult.class)))
+                .thenReturn("结果 1");
+        when(runLogRepository.save(any(DigitalEmployeeRunLog.class))).thenAnswer(invocation -> {
+            DigitalEmployeeRunLog log = invocation.getArgument(0);
+            log.setId(116L);
+            return log;
+        });
+        when(employeeRepository.save(any(DigitalEmployee.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        DigitalEmployeeService service = new DigitalEmployeeService(
+                employeeRepository, runLogRepository, pluginExecutor, resultRefiner,
+                pageParamResolver, opsAlertService, tenantRepository, txProvider);
+        service.run(16L, new DigitalEmployeeRunRequest());
+
+        InOrder order = Mockito.inOrder(pluginExecutor, resultRefiner, txManager, runLogRepository);
+        order.verify(pluginExecutor).execute(eq(SmartSqlExecutor.PLUGIN_ID), any(), any(), any(), eq(SqlExecutionResult.class));
+        order.verify(resultRefiner).refine(any(), anyString(), any());
+        order.verify(txManager).getTransaction(any(TransactionDefinition.class));
+        order.verify(runLogRepository).save(any(DigitalEmployeeRunLog.class));
+        order.verify(txManager).commit(any());
+    }
+
+    @Test
+    void shouldFilterEmployeesAndOverviewOnDatabaseSide() {
+        DigitalEmployeeRepository employeeRepository = Mockito.mock(DigitalEmployeeRepository.class);
+        DigitalEmployeeRunLogRepository runLogRepository = Mockito.mock(DigitalEmployeeRunLogRepository.class);
+        AgentPluginExecutor pluginExecutor = Mockito.mock(AgentPluginExecutor.class);
+        ResultRefiner resultRefiner = Mockito.mock(ResultRefiner.class);
+        PageParamResolver pageParamResolver = Mockito.mock(PageParamResolver.class);
+        OpsAlertService opsAlertService = Mockito.mock(OpsAlertService.class);
+        TenantRepository tenantRepository = Mockito.mock(TenantRepository.class);
+
+        when(employeeRepository.searchEmployees(eq(0), eq("TENANT_A"), eq(1), eq("order\\_100\\%")))
+                .thenReturn(List.of());
+        when(employeeRepository.findByIsDeletedAndTenantId(eq(0), eq("TENANT_A")))
+                .thenReturn(List.of());
+        when(runLogRepository.countInWindow(eq("TENANT_A"), any(), any())).thenReturn(0L);
+        when(runLogRepository.countSuccessInWindow(eq("TENANT_A"), any(), any())).thenReturn(0L);
+        when(runLogRepository.findTopRunEmployees(eq("TENANT_A"), any(), any(), eq(5))).thenReturn(List.of());
+
+        DigitalEmployeeService service = new DigitalEmployeeService(
+                employeeRepository, runLogRepository, pluginExecutor, resultRefiner,
+                pageParamResolver, opsAlertService, tenantRepository);
+
+        service.listEmployees("TENANT_A", "order_100%", 1);
+        service.overview("TENANT_A", 24);
+
+        Mockito.verify(employeeRepository).searchEmployees(0, "TENANT_A", 1, "order\\_100\\%");
+        Mockito.verify(employeeRepository).findByIsDeletedAndTenantId(0, "TENANT_A");
+        Mockito.verify(employeeRepository, Mockito.never()).findByIsDeleted(0);
     }
 }

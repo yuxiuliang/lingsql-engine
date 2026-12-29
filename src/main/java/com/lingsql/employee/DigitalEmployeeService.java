@@ -36,14 +36,18 @@ import com.lingsql.ops.OpsAlertService;
 import com.lingsql.ops.model.AlertDispatchResult;
 import com.lingsql.tenant.entity.TenantInfo;
 import com.lingsql.tenant.repository.TenantRepository;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.scheduling.support.CronExpression;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
@@ -51,7 +55,6 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -59,6 +62,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -68,7 +73,6 @@ import java.util.stream.Collectors;
  * @date 2026-02-28
  */
 @Service
-@RequiredArgsConstructor
 public class DigitalEmployeeService {
 
     private static final Integer ACTIVE_STATUS = 1;
@@ -99,6 +103,7 @@ public class DigitalEmployeeService {
     private static final int MAX_WINDOW_HOURS = 24 * 7;
     private static final int MIN_WINDOW_HOURS = 1;
     private static final int TOP_EMPLOYEE_LIMIT = 5;
+    private static final Pattern TEMPLATE_PLACEHOLDER_PATTERN = Pattern.compile("\\{([A-Za-z0-9_]+)\\}");
     /**
      * 数字员工单次运行的固定策略：只允许系统安全查询插件，一次调用，具备有界自愈与截止时间。
      */
@@ -118,6 +123,48 @@ public class DigitalEmployeeService {
     private final PageParamResolver pageParamResolver;
     private final OpsAlertService opsAlertService;
     private final TenantRepository tenantRepository;
+    private final TransactionTemplate shortWriteTransactionTemplate;
+
+    @Autowired
+    public DigitalEmployeeService(DigitalEmployeeRepository employeeRepository,
+                                  DigitalEmployeeRunLogRepository runLogRepository,
+                                  AgentPluginExecutor pluginExecutor,
+                                  ResultRefiner resultRefiner,
+                                  PageParamResolver pageParamResolver,
+                                  OpsAlertService opsAlertService,
+                                  TenantRepository tenantRepository,
+                                  ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
+        this.employeeRepository = employeeRepository;
+        this.runLogRepository = runLogRepository;
+        this.pluginExecutor = pluginExecutor;
+        this.resultRefiner = resultRefiner;
+        this.pageParamResolver = pageParamResolver;
+        this.opsAlertService = opsAlertService;
+        this.tenantRepository = tenantRepository;
+        PlatformTransactionManager txManager = transactionManagerProvider == null
+                ? null : transactionManagerProvider.getIfAvailable();
+        if (txManager != null) {
+            TransactionTemplate template = new TransactionTemplate(txManager);
+            template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            this.shortWriteTransactionTemplate = template;
+        } else {
+            this.shortWriteTransactionTemplate = null;
+        }
+    }
+
+    /**
+     * 兼容单测构造（无事务管理器时直接执行持久化回调）。
+     */
+    DigitalEmployeeService(DigitalEmployeeRepository employeeRepository,
+                           DigitalEmployeeRunLogRepository runLogRepository,
+                           AgentPluginExecutor pluginExecutor,
+                           ResultRefiner resultRefiner,
+                           PageParamResolver pageParamResolver,
+                           OpsAlertService opsAlertService,
+                           TenantRepository tenantRepository) {
+        this(employeeRepository, runLogRepository, pluginExecutor, resultRefiner,
+                pageParamResolver, opsAlertService, tenantRepository, null);
+    }
 
     /**
      * 查询数字员工列表。
@@ -131,12 +178,8 @@ public class DigitalEmployeeService {
      */
     public List<DigitalEmployeeView> listEmployees(String tenantId, String keyword, Integer status) {
         String safeTenantId = normalizeText(tenantId);
-        String safeKeyword = normalizeKeyword(keyword);
-        return employeeRepository.findByIsDeleted(NOT_DELETED).stream()
-                .filter(employee -> matchTenant(employee, safeTenantId))
-                .filter(employee -> matchStatus(employee, status))
-                .filter(employee -> matchKeyword(employee, safeKeyword))
-                .sorted(Comparator.comparing(DigitalEmployee::getUpdateTime, Comparator.nullsLast(Comparator.naturalOrder())).reversed())
+        String safeKeyword = escapeLikeKeyword(normalizeKeyword(keyword));
+        return employeeRepository.searchEmployees(NOT_DELETED, safeTenantId, status, safeKeyword).stream()
                 .map(this::toView)
                 .toList();
     }
@@ -346,33 +389,34 @@ public class DigitalEmployeeService {
     /**
      * 运行数字员工。
      *
+     * <p>不在本方法外层开启长事务：LLM 调用与外部推送耗时较长且不可回滚，
+     * 仅在结果落库与员工统计更新时启用独立短事务，避免连接池占用与 rollback-only 连锁失败。</p>
+     *
      * @param id      员工ID
      * @param request 执行请求
      * @return 执行结果
      * @author 余炘洋
      * @date 2026-02-28
      */
-    @Transactional
     public DigitalEmployeeRunResult run(Long id, DigitalEmployeeRunRequest request) {
         DigitalEmployee employee = requireEmployee(id);
         if (!ACTIVE_STATUS.equals(employee.getStatus())) {
             throw new BizException(ErrorCode.INVALID_PARAM, "数字员工已停用，无法执行");
         }
-        // 注意：手动执行失败往往在事务提交时才抛出（UnexpectedRollbackException），
-        // 本方法内部接不到，失败记账在 DigitalEmployeeAdminController 完成。
         return withEmployeeTenant(employee, () -> runInternal(employee, request, null));
     }
 
     /**
      * 运行定时数字员工。
      *
-     * @param id                 员工ID
+     * <p>不在外层开启覆盖模型与推送的长事务，持久化与统计更新走独立短事务。</p>
+     *
+     * @param id                   员工ID
      * @param expectedScheduleTime 本次计划触发时间
      * @return 执行结果
      * @author 余炘洋
      * @date 2026-04-14
      */
-    @Transactional
     public DigitalEmployeeRunResult runScheduled(Long id, LocalDateTime expectedScheduleTime) {
         DigitalEmployee employee = requireEmployee(id);
         if (!ACTIVE_STATUS.equals(employee.getStatus()) || !ACTIVE_STATUS.equals(employee.getScheduleEnabled())) {
@@ -382,14 +426,11 @@ public class DigitalEmployeeService {
     }
 
     /**
-     * 在员工所属租户的上下文中执行，结束后精确还原调用方原有上下文。
+     * 在员工所属租户的隔离上下文中执行，结束后精确还原调用方原有上下文。
      *
-     * <p>{@code DynamicDataSource} 通过 {@link TenantContext} 选择租户数据源：HTTP 请求由过滤器写入上下文，
-     * 而定时调度线程没有任何请求上下文。若此处不显式建立租户上下文，查询会回落到默认数据源（控制库），
-     * 表现为 {@code StatementCallback; bad SQL grammar}（底层实为表不存在）。手工调用
-     * {@code /admin/digital-employees/\{id\}/run} 时上下文是管理员租户，同样会让执行落到错误的库。</p>
-     *
-     * <p>调度线程会被复用，必须在 {@code finally} 中还原，避免租户上下文泄漏到下一个任务。</p>
+     * <p>显式写入 {@code new SessionInfo(employee.getTenantId(), null)} 并清空 {@code conversationId}：
+     * 既确保 {@code DynamicDataSource} 路由到目标租户库，又防止手动运行时把管理员的 {@code userId}
+     * 与聊天会话上下文污染进数字员工的提示词记忆。</p>
      *
      * @param employee 数字员工
      * @param action   在租户上下文中执行的逻辑
@@ -401,15 +442,13 @@ public class DigitalEmployeeService {
     private <T> T withEmployeeTenant(DigitalEmployee employee, Supplier<T> action) {
         SessionInfo previousSession = TenantContext.getSessionInfo();
         String previousConversationId = TenantContext.getConversationId();
-        TenantContext.setTenantId(employee.getTenantId());
+        TenantContext.clear();
+        TenantContext.setSessionInfo(new SessionInfo(employee.getTenantId(), null));
         try {
             return action.get();
-        }
-        finally {
-            if (previousSession == null) {
-                TenantContext.clear();
-            }
-            else {
+        } finally {
+            TenantContext.clear();
+            if (previousSession != null) {
                 TenantContext.setSessionInfo(previousSession);
             }
             if (StringUtils.hasText(previousConversationId)) {
@@ -486,9 +525,9 @@ public class DigitalEmployeeService {
         LocalDateTime endTime = LocalDateTime.now();
         LocalDateTime startTime = endTime.minusHours(safeWindowHours);
 
-        List<DigitalEmployee> employeeList = employeeRepository.findByIsDeleted(NOT_DELETED).stream()
-                .filter(employee -> matchTenant(employee, safeTenantId))
-                .toList();
+        List<DigitalEmployee> employeeList = StringUtils.hasText(safeTenantId)
+                ? employeeRepository.findByIsDeletedAndTenantId(NOT_DELETED, safeTenantId)
+                : employeeRepository.findByIsDeleted(NOT_DELETED);
         long totalEmployeeCount = employeeList.size();
         long activeEmployeeCount = employeeList.stream()
                 .filter(employee -> ACTIVE_STATUS.equals(employee.getStatus()))
@@ -549,8 +588,9 @@ public class DigitalEmployeeService {
                                                  DigitalEmployeeRunRequest request,
                                                  LocalDateTime expectedScheduleTime) {
         String question = resolveRunQuestion(employee, request);
+        // 手动触发强制归类为 MANUAL，禁止客户端伪造 SCHEDULED 触发定时告警与群推送。
         String triggerSource = expectedScheduleTime == null
-                ? resolveTriggerSource(request == null ? null : request.getTriggerSource())
+                ? TRIGGER_SOURCE_MANUAL
                 : TRIGGER_SOURCE_SCHEDULED;
         String workflowRequestId = RequestTraceContext.resolveRequestId();
         AgentExecutionContext executionContext = new AgentExecutionContext(
@@ -583,7 +623,10 @@ public class DigitalEmployeeService {
             executionResult = SqlExecutionResult.failure(null, EXECUTION_ERROR_MESSAGE);
         }
         SqlExecutionResult safeResult = sanitizeExecutionResult(executionResult);
-        String answer = resultRefiner.refine(executionContext, question, safeResult);
+        // 安全不变量（AGENTS.md §5）：业务分析师只能读取通过安全查询模块返回的受限结果集，失败结果不得进入分析模型。
+        String answer = safeResult.isSuccess()
+                ? resultRefiner.refine(executionContext, question, safeResult)
+                : safeResult.getErrorMessage();
         long durationMs = Math.max(0L, System.currentTimeMillis() - startMs);
         LocalDateTime now = LocalDateTime.now();
 
@@ -606,23 +649,7 @@ public class DigitalEmployeeService {
         runLog.setAlertDeliveryDetail(resolveDispatchDetail(alertDispatchResult));
         runLog.setPushDeliveryStatus(resolveDispatchStatus(pushDispatchResult));
         runLog.setPushDeliveryDetail(resolveDispatchDetail(pushDispatchResult));
-        DigitalEmployeeRunLog savedRunLog = runLogRepository.save(runLog);
-
-        long runCount = employee.getRunCount() == null ? 0L : employee.getRunCount();
-        long successCount = employee.getSuccessCount() == null ? 0L : employee.getSuccessCount();
-        employee.setRunCount(runCount + 1);
-        if (safeResult.isSuccess()) {
-            successCount += 1;
-        }
-        employee.setSuccessCount(successCount);
-        employee.setLastRunStatus(safeResult.isSuccess() ? ACTIVE_STATUS : INACTIVE_STATUS);
-        employee.setLastRunTime(now);
-        if (expectedScheduleTime != null) {
-            employee.setLastScheduleTime(expectedScheduleTime);
-        }
-        employee.setLastErrorMessage(safeResult.isSuccess() ? null : safeResult.getErrorMessage());
-        employee.setUpdateTime(now);
-        employeeRepository.save(employee);
+        DigitalEmployeeRunLog savedRunLog = persistRunOutcome(employee, runLog, safeResult, expectedScheduleTime, now);
 
         DigitalEmployeeRunResult result = new DigitalEmployeeRunResult();
         result.setRunLogId(savedRunLog.getId());
@@ -641,6 +668,43 @@ public class DigitalEmployeeService {
         return result;
     }
 
+    /**
+     * 在独立短事务中落库运行日志并刷新员工统计，避免长事务持有数据库连接。
+     */
+    private DigitalEmployeeRunLog persistRunOutcome(DigitalEmployee employee,
+                                                    DigitalEmployeeRunLog runLog,
+                                                    SqlExecutionResult safeResult,
+                                                    LocalDateTime expectedScheduleTime,
+                                                    LocalDateTime now) {
+        Supplier<DigitalEmployeeRunLog> action = () -> {
+            DigitalEmployeeRunLog savedRunLog = runLogRepository.save(runLog);
+            DigitalEmployee target = employee.getId() == null
+                    ? employee
+                    : employeeRepository.findByIdAndIsDeleted(employee.getId(), NOT_DELETED).orElse(employee);
+            long runCount = target.getRunCount() == null ? 0L : target.getRunCount();
+            long successCount = target.getSuccessCount() == null ? 0L : target.getSuccessCount();
+            target.setRunCount(runCount + 1);
+            if (safeResult.isSuccess()) {
+                successCount += 1;
+            }
+            target.setSuccessCount(successCount);
+            target.setLastRunStatus(safeResult.isSuccess() ? ACTIVE_STATUS : INACTIVE_STATUS);
+            target.setLastRunTime(now);
+            if (expectedScheduleTime != null
+                    && (target.getLastScheduleTime() == null || target.getLastScheduleTime().isBefore(expectedScheduleTime))) {
+                target.setLastScheduleTime(expectedScheduleTime);
+            }
+            target.setLastErrorMessage(safeResult.isSuccess() ? null : safeResult.getErrorMessage());
+            target.setUpdateTime(now);
+            employeeRepository.save(target);
+            return savedRunLog;
+        };
+        if (shortWriteTransactionTemplate == null) {
+            return action.get();
+        }
+        return shortWriteTransactionTemplate.execute(status -> action.get());
+    }
+
     private DigitalEmployee requireEmployee(Long id) {
         if (id == null) {
             throw new BizException(ErrorCode.INVALID_PARAM, "数字员工ID不能为空");
@@ -657,17 +721,6 @@ public class DigitalEmployeeService {
             return employee.getDefaultQuestion().trim();
         }
         throw new BizException(ErrorCode.INVALID_PARAM, "执行问题不能为空");
-    }
-
-    private String resolveTriggerSource(String triggerSource) {
-        if (!StringUtils.hasText(triggerSource)) {
-            return TRIGGER_SOURCE_MANUAL;
-        }
-        String normalized = triggerSource.trim().toUpperCase(Locale.ROOT);
-        if (normalized.length() > 32) {
-            throw new BizException(ErrorCode.INVALID_PARAM, "触发来源长度不能超过32");
-        }
-        return normalized;
     }
 
     private SqlExecutionResult sanitizeExecutionResult(SqlExecutionResult executionResult) {
@@ -891,35 +944,45 @@ public class DigitalEmployeeService {
         return details;
     }
 
+    /**
+     * 构造客户群推送模板可用变量：仅包含客户可见的业务字段，彻底剔除
+     * {@code tenantId}/{@code employeeId}/{@code pushChannels}/{@code triggerSource}/{@code sql}，
+     * 防止客户自定义模板或二阶替换将内部配置与 SQL 泄露到客户群。
+     */
     private Map<String, String> buildPushTemplateValues(DigitalEmployee employee,
                                                         DigitalEmployeeRunLog runLog,
                                                         SqlExecutionResult executionResult,
                                                         String question,
                                                         String answer) {
         Map<String, String> values = new LinkedHashMap<>();
-        values.put("tenantId", defaultText(employee.getTenantId()));
-        values.put("employeeId", employee.getId() == null ? "-" : String.valueOf(employee.getId()));
         values.put("employeeName", defaultText(employee.getEmployeeName()));
         values.put("scenario", defaultText(employee.getScenario()));
         values.put("question", abbreviate(defaultText(question), 120));
         values.put("answer", abbreviate(defaultText(answer), 180));
-        values.put("pushChannels", String.join(",", resolveEffectivePushChannels(employee)));
         values.put("resultRows", String.valueOf(resolveResultRows(executionResult)));
         values.put("executeTime", runLog.getCreateTime() == null ? "-" : runLog.getCreateTime().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
-        values.put("triggerSource", defaultText(runLog.getTriggerSource()));
-        values.put("sql", abbreviate(defaultText(executionResult == null ? null : executionResult.getSql()), 180));
         return values;
     }
 
+    /**
+     * 单次正则替换模板占位符，杜绝链式 {@code String.replace} 导致的二阶占位符注入。
+     */
     private String renderPushTemplate(String configuredTemplate,
                                       String defaultTemplate,
                                       Map<String, String> values) {
         String template = StringUtils.hasText(configuredTemplate) ? configuredTemplate : defaultTemplate;
-        String rendered = template;
-        for (Map.Entry<String, String> entry : values.entrySet()) {
-            rendered = rendered.replace("{" + entry.getKey() + "}", defaultText(entry.getValue()));
+        Matcher matcher = TEMPLATE_PLACEHOLDER_PATTERN.matcher(template);
+        StringBuilder rendered = new StringBuilder();
+        while (matcher.find()) {
+            String key = matcher.group(1);
+            if (values.containsKey(key)) {
+                matcher.appendReplacement(rendered, Matcher.quoteReplacement(defaultText(values.get(key))));
+            } else {
+                matcher.appendReplacement(rendered, Matcher.quoteReplacement(matcher.group(0)));
+            }
         }
-        return rendered;
+        matcher.appendTail(rendered);
+        return rendered.toString();
     }
 
     private List<String> parsePushChannels(String value) {
@@ -1042,6 +1105,16 @@ public class DigitalEmployeeService {
         return value.trim().toLowerCase(Locale.ROOT);
     }
 
+    private String escapeLikeKeyword(String value) {
+        if (!StringUtils.hasText(value)) {
+            return null;
+        }
+        return value
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
+    }
+
     private String normalizeCode(String value) {
         if (!StringUtils.hasText(value)) {
             return null;
@@ -1057,37 +1130,6 @@ public class DigitalEmployeeService {
             throw new BizException(ErrorCode.INVALID_PARAM, "状态值非法");
         }
         return status;
-    }
-
-    private boolean matchTenant(DigitalEmployee employee, String tenantId) {
-        if (!StringUtils.hasText(tenantId)) {
-            return true;
-        }
-        return tenantId.equals(employee.getTenantId());
-    }
-
-    private boolean matchStatus(DigitalEmployee employee, Integer status) {
-        if (status == null) {
-            return true;
-        }
-        return status.equals(employee.getStatus());
-    }
-
-    private boolean matchKeyword(DigitalEmployee employee, String keyword) {
-        if (!StringUtils.hasText(keyword)) {
-            return true;
-        }
-        return containsIgnoreCase(employee.getEmployeeCode(), keyword)
-                || containsIgnoreCase(employee.getEmployeeName(), keyword)
-                || containsIgnoreCase(employee.getRoleName(), keyword)
-                || containsIgnoreCase(employee.getScenario(), keyword);
-    }
-
-    private boolean containsIgnoreCase(String source, String keyword) {
-        if (!StringUtils.hasText(source) || !StringUtils.hasText(keyword)) {
-            return false;
-        }
-        return source.toLowerCase(Locale.ROOT).contains(keyword);
     }
 
     private String generateEmployeeCode(String tenantId) {

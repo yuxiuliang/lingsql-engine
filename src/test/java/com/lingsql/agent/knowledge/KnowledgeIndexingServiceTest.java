@@ -1,8 +1,10 @@
 package com.lingsql.agent.knowledge;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.ai.vectorstore.filter.Filter;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -83,5 +85,33 @@ class KnowledgeIndexingServiceTest {
         String content = "x".repeat(800 * 400);
         int chunks = service().indexPublished("t1", "超大", content, "1.0");
         assertTrue(chunks <= 200, "分块数必须有上限，避免单文档打爆向量库");
+    }
+
+    @Test
+    void indexPublishedWithDocumentIdWritesDocumentIdMetadata() {
+        int chunks = service().indexPublished(42L, "tenant-x", "口径", "内容片段", "1.2");
+        assertEquals(1, chunks);
+        assertEquals("42", written.get(0).getMetadata().get(KnowledgeIndexingService.METADATA_DOCUMENT_ID));
+    }
+
+    @Test
+    void removeDocumentDeletesByTenantAndDocumentIdFilter() {
+        KnowledgeIndexingService service = service();
+        service.removeDocument("tenant-x", 42L);
+
+        ArgumentCaptor<Filter.Expression> filterCaptor = ArgumentCaptor.forClass(Filter.Expression.class);
+        verify(vectorStore).delete(filterCaptor.capture());
+        assertNotNull(filterCaptor.getValue());
+        assertTrue(filterCaptor.getValue().toString().contains("tenant-x"));
+        assertTrue(filterCaptor.getValue().toString().contains("42"));
+    }
+
+    @Test
+    void removeDocumentNoOpsWhenMissingParams() {
+        KnowledgeIndexingService service = service();
+        service.removeDocument(" ", 42L);
+        service.removeDocument("tenant-x", null);
+
+        verify(vectorStore, never()).delete(any(Filter.Expression.class));
     }
 }

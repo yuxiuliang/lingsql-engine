@@ -97,4 +97,21 @@ class VectorKnowledgeCorpusProviderTest {
         assertEquals(20, captured.get(0).getTopK());
         assertTrue(captured.get(0).hasFilterExpression());
     }
+
+    @Test
+    void retrieveUsesDocumentIdMetadataAndDropsMissingVersion() {
+        Document withDocId = new Document("含 document_id",
+                Map.of("tenant_id", "t1", "status", "PUBLISHED", "document_id", "88", "title", "口径", "version", "2.0"));
+        Document missingVersion = new Document("缺版本",
+                Map.of("tenant_id", "t1", "status", "PUBLISHED", "document_id", "89", "title", "无版本"));
+        when(vectorStore.similaritySearch(any(SearchRequest.class))).thenReturn(List.of(withDocId, missingVersion));
+
+        VectorKnowledgeCorpusProvider provider = new VectorKnowledgeCorpusProvider(vectorStore);
+        var result = provider.retrieve("t1", "口径", 5);
+
+        assertTrue(result.success());
+        assertEquals(1, result.hits().size());
+        assertEquals("88", result.hits().get(0).documentId());
+        assertEquals("2.0", result.hits().get(0).version());
+    }
 }

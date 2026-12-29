@@ -22,6 +22,7 @@
     {"permCode": "MENU:ADMIN:BILLING", "permName": "菜单-计费规则", "permType": "MENU", "status": 1},
     {"permCode": "MENU:ADMIN:DIGITAL_EMPLOYEE", "permName": "菜单-数字员工", "permType": "MENU", "status": 1},
     {"permCode": "MENU:ADMIN:PLUGIN", "permName": "菜单-插件治理", "permType": "MENU", "status": 1},
+    {"permCode": "MENU:ADMIN:KNOWLEDGE", "permName": "菜单-知识库管理", "permType": "MENU", "status": 1},
     {"permCode": "MENU:MEMORY", "permName": "菜单-我的记忆", "permType": "MENU", "status": 1},
     {"permCode": "MENU:ADMIN:APPROVAL", "permName": "菜单-人工审批", "permType": "MENU", "status": 1},
     {"permCode": "API:CHAT:ASK", "permName": "接口-问答", "permType": "API", "status": 1},
@@ -87,7 +88,9 @@
     {"permCode": "RBAC:EXPERIENCE:READ", "permName": "接口-体验账号读取", "permType": "API", "status": 1},
     {"permCode": "RBAC:EXPERIENCE:WRITE", "permName": "接口-体验账号维护", "permType": "API", "status": 1},
     {"permCode": "ADMIN:PLUGIN:READ", "permName": "接口-插件治理读取", "permType": "API", "status": 1},
-    {"permCode": "ADMIN:PLUGIN:WRITE", "permName": "接口-租户插件授权维护", "permType": "API", "status": 1}
+    {"permCode": "ADMIN:PLUGIN:WRITE", "permName": "接口-租户插件授权维护", "permType": "API", "status": 1},
+    {"permCode": "ADMIN:KNOWLEDGE:READ", "permName": "接口-知识库文档读取", "permType": "API", "status": 1},
+    {"permCode": "ADMIN:KNOWLEDGE:WRITE", "permName": "接口-知识库文档维护", "permType": "API", "status": 1}
   ],
   "menus": [
     {"menuCode": "MENU_CHAT", "menuName": "智能问答", "parentCode": null, "path": "/chat", "component": "ChatPage", "icon": "chat", "sort": 10, "visible": 1, "status": 1, "permCode": "MENU:CHAT"},
@@ -99,6 +102,7 @@
     {"menuCode": "MENU_ADMIN_DIGITAL_EMPLOYEE", "menuName": "数字员工", "parentCode": "MENU_ADMIN", "path": "/digital-employee", "component": "DigitalEmployee", "icon": "robot", "sort": 116, "visible": 1, "status": 1, "permCode": "MENU:ADMIN:DIGITAL_EMPLOYEE"},
     {"menuCode": "MENU_ADMIN_PLUGIN", "menuName": "插件治理", "parentCode": "MENU_ADMIN", "path": "/plugin", "component": "PluginManage", "icon": "robot", "sort": 196, "visible": 1, "status": 1, "permCode": "MENU:ADMIN:PLUGIN"},
     {"menuCode": "MENU_ADMIN_MEMORY", "menuName": "记忆治理", "parentCode": "MENU_ADMIN", "path": "/memory-admin", "component": "MemoryAdmin", "icon": "collection", "sort": 197, "visible": 1, "status": 1, "permCode": "MENU:ADMIN:MEMORY"},
+    {"menuCode": "MENU_ADMIN_KNOWLEDGE", "menuName": "知识库管理", "parentCode": "MENU_ADMIN", "path": "/knowledge", "component": "KnowledgeManage", "icon": "knowledge", "sort": 198, "visible": 1, "status": 1, "permCode": "MENU:ADMIN:KNOWLEDGE"},
     {"menuCode": "MENU_ADMIN_BILLING", "menuName": "计费规则", "parentCode": "MENU_ADMIN", "path": "/billing", "component": "BillingManage", "icon": "billing", "sort": 118, "visible": 1, "status": 1, "permCode": "MENU:ADMIN:BILLING"},
     {"menuCode": "MENU_ADMIN_TENANT", "menuName": "租户管理", "parentCode": "MENU_ADMIN", "path": "/tenant", "component": "TenantManage", "icon": "tenant", "sort": 110, "visible": 1, "status": 1, "permCode": "MENU:ADMIN:TENANT"},
     {"menuCode": "MENU_ADMIN_DATASOURCE", "menuName": "数据源管理", "parentCode": "MENU_ADMIN", "path": "/datasource", "component": "TenantConfig", "icon": "tenant", "sort": 115, "visible": 1, "status": 1, "permCode": "MENU:ADMIN:DATASOURCE"},

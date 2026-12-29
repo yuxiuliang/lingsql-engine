@@ -40,6 +40,8 @@ public class VectorKnowledgeCorpusProvider implements KnowledgeRetrievePlugin.Kn
 
     private static final String METADATA_TENANT_ID = "tenant_id";
 
+    private static final String METADATA_DOCUMENT_ID = KnowledgeIndexingService.METADATA_DOCUMENT_ID;
+
     private static final String METADATA_TITLE = "title";
 
     private static final String METADATA_VERSION = "version";
@@ -70,12 +72,15 @@ public class VectorKnowledgeCorpusProvider implements KnowledgeRetrievePlugin.Kn
                 .limit(topK)
                 .filter(document -> tenantId.equals(metadata(document, METADATA_TENANT_ID)))
                 .map(document -> KnowledgeRetrievePlugin.toHit(
-                        document.getId(),
+                        resolveDocumentId(document),
                         metadata(document, METADATA_TITLE),
                         metadata(document, METADATA_VERSION),
                         KnowledgeRetrievePlugin.SOURCE_VECTOR_STORE,
                         document.getText()))
-                .filter(hit -> hit.documentId() != null && !hit.title().isEmpty() && !hit.snippet().isEmpty())
+                .filter(hit -> hit.documentId() != null
+                        && !hit.title().isEmpty()
+                        && !hit.version().isEmpty()
+                        && !hit.snippet().isEmpty())
                 .toList();
         if (hits.size() < documents.size()) {
             log.warn("向量知识召回存在无溯源分块，已丢弃: 命中 {} 条中保留 {} 条", documents.size(), hits.size());
@@ -84,6 +89,14 @@ public class VectorKnowledgeCorpusProvider implements KnowledgeRetrievePlugin.Kn
                 !hits.isEmpty(),
                 hits.isEmpty() ? "NO_HIT" : "OK",
                 hits);
+    }
+
+    private String resolveDocumentId(Document document) {
+        String metadataDocId = metadata(document, METADATA_DOCUMENT_ID);
+        if (metadataDocId != null && !metadataDocId.isBlank()) {
+            return metadataDocId;
+        }
+        return document.getId();
     }
 
     private String metadata(Document document, String key) {

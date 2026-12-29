@@ -96,13 +96,15 @@ class KnowledgeRetrievePluginTest {
     }
 
     @Test
-    void shouldDropHitsWithoutTraceableSource() {
+    void shouldDropHitsWithoutTraceableSourceOrVersion() {
         KnowledgeRetrievePlugin.KnowledgeCorpusProvider provider = (tenantId, query, maxResults) ->
                 new KnowledgeRetrievePlugin.Result(true, "OK", List.of(
                         new KnowledgeRetrievePlugin.KnowledgeHit(null, "标题", "1.0", "DB_CORPUS", "无文档标识"),
                         new KnowledgeRetrievePlugin.KnowledgeHit("doc-2", "标题", "1.0", "DB_CORPUS", "  "),
                         new KnowledgeRetrievePlugin.KnowledgeHit("doc-3", "", "1.0", "DB_CORPUS", "无标题"),
                         new KnowledgeRetrievePlugin.KnowledgeHit("doc-4", "标题", "1.0", "", "无来源"),
+                        new KnowledgeRetrievePlugin.KnowledgeHit("doc-6", "标题", "  ", "DB_CORPUS", "无版本号"),
+                        new KnowledgeRetrievePlugin.KnowledgeHit("doc-7", "标题", null, "DB_CORPUS", "空版本号"),
                         new KnowledgeRetrievePlugin.KnowledgeHit("doc-5", "标题", "1.0", "DB_CORPUS", "保留")));
         KnowledgeRetrievePlugin plugin = new KnowledgeRetrievePlugin(List.of(provider));
 
@@ -111,6 +113,44 @@ class KnowledgeRetrievePluginTest {
 
         assertEquals(1, result.hits().size());
         assertEquals("doc-5", result.hits().get(0).documentId());
+    }
+
+    @Test
+    void shouldFallbackToNextProviderWhenPrimaryThrows() {
+        KnowledgeRetrievePlugin.KnowledgeCorpusProvider primaryVector = (tenantId, query, maxResults) -> {
+            throw new IllegalStateException("ES connection refused");
+        };
+        KnowledgeRetrievePlugin.KnowledgeCorpusProvider fallbackDb = (tenantId, query, maxResults) ->
+                new KnowledgeRetrievePlugin.Result(true, "OK", List.of(
+                        KnowledgeRetrievePlugin.toHit("doc-db", "降级口径", "1.0", KnowledgeRetrievePlugin.SOURCE_DB_CORPUS, "来自数据库兜底")));
+        KnowledgeRetrievePlugin plugin = new KnowledgeRetrievePlugin(List.of(primaryVector, fallbackDb));
+
+        KnowledgeRetrievePlugin.Result result = plugin.execute(
+                context(), control(), new KnowledgeRetrievePlugin.Request("口径", 5));
+
+        assertTrue(result.success());
+        assertEquals("OK", result.status());
+        assertEquals(1, result.hits().size());
+        assertEquals("doc-db", result.hits().get(0).documentId());
+        assertEquals(KnowledgeRetrievePlugin.SOURCE_DB_CORPUS, result.hits().get(0).source());
+    }
+
+    @Test
+    void shouldFailClosedWhenAllProvidersThrow() {
+        KnowledgeRetrievePlugin.KnowledgeCorpusProvider first = (tenantId, query, maxResults) -> {
+            throw new IllegalStateException("vector down");
+        };
+        KnowledgeRetrievePlugin.KnowledgeCorpusProvider second = (tenantId, query, maxResults) -> {
+            throw new IllegalStateException("db down");
+        };
+        KnowledgeRetrievePlugin plugin = new KnowledgeRetrievePlugin(List.of(first, second));
+
+        KnowledgeRetrievePlugin.Result result = plugin.execute(
+                context(), control(), new KnowledgeRetrievePlugin.Request("口径", 5));
+
+        assertFalse(result.success());
+        assertEquals("PROVIDER_UNAVAILABLE", result.status());
+        assertTrue(result.hits().isEmpty());
     }
 
     @Test
